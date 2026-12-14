@@ -2,7 +2,8 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
-Версія 1.1.0 (14.12.2026): повні тексти рішень — команда tekst і poshuk --de povnyi
+Версія 1.2.0 (14.12.2026): юрисдикції Російської Федерації (rus) і Білорусі (blr) повністю виключено
+— їх немає в жодній команді (правило проєкту СДІ); 1.1.0 — повні тексти рішень (tekst, poshuk --de povnyi)
 
 Індекс (SQLite + FTS5) збирає репозиторій viacheslavpleskach-cpu/codices-indeks і публікує в релізі
 «indeks»; скрипт сам завантажує його в ~/.cache/codices (CODICES_CACHE) і далі працює локально.
@@ -41,12 +42,17 @@ import textwrap
 import time
 import urllib.request
 
-VERSIIA = "1.1.0"
+VERSIIA = "1.2.0"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
 UA = "SDI-research/1.0"
 KESH = os.path.expanduser(os.environ.get("CODICES_CACHE", "~/.cache/codices"))
+# Юрисдикції, які проєкт СДІ повністю ігнорує (правило користувача від 14.12.2026): не шукаються, не
+# показуються, не рахуються в тезаурусі й переліку юрисдикцій, картки й тексти не видаються.
+VYKLIUCHENI = ("rus", "blr")  # Російська Федерація, Білорусь
+VYKL_SQL = "p.krajina NOT IN ('rus', 'blr')"
+VYKL_POVIDOMLENNIA = "Юрисдикції Російської Федерації та Білорусі виключено з роботи (правило проєкту СДІ)."
 DZHERELO = ("Джерело: CODICES, Європейська комісія «За демократію через право» (Венеційська комісія), "
             "Рада Європи — https://codices.coe.int")
 
@@ -241,6 +247,11 @@ def vyvesty(riadky, kolonky, shliakh):
 
 
 # ---------- команди ----------
+def vykliuchenyi_kod(kod):
+    """True, якщо код CODICES (RUS-2008-2-002) чи код юрисдикції належить виключеній юрисдикції."""
+    return (kod or "").strip().split("-")[0].lower() in VYKLIUCHENI
+
+
 def k_indeks(a):
     onovyty(prymusovo=a.onovyty)
     m = lok_meta()
@@ -252,9 +263,14 @@ def k_indeks(a):
 
 
 def umovy_poshuku(a, con):
-    umovy, par = [], []
+    umovy, par = [VYKL_SQL], []
     if a.krajina:
         k = [x.strip().lower() for x in a.krajina.split(",") if x.strip()]
+        if any(x in VYKLIUCHENI for x in k):
+            log(f"{VYKL_POVIDOMLENNIA} Пропущено: {', '.join(x for x in k if x in VYKLIUCHENI)}")
+            k = [x for x in k if x not in VYKLIUCHENI]
+            if not k:
+                raise SystemExit(VYKL_POVIDOMLENNIA)
         umovy.append(f"p.krajina IN ({','.join('?' * len(k))})")
         par += k
     if a.kontynent:
@@ -384,6 +400,8 @@ def druk_kartky(d, mova, m=None, z_api=False):
 def k_kartka(a):
     con, m = zjednannia()
     p = znaity(con, a.kod)
+    if p and vykliuchenyi_kod(p["krajina"]):
+        raise SystemExit(VYKL_POVIDOMLENNIA)
     if not p:
         raise SystemExit(f"У індексі немає {a.kod}. Якщо précis новий — спробуйте: zhyvo {a.kod}")
     kr = con.execute("SELECT * FROM krainy WHERE kod = ?", (p["krajina"],)).fetchone()
@@ -410,7 +428,8 @@ def k_tezaurus(a):
     if not rows:
         raise SystemExit(f"Рубрик за «{q}» не знайдено (тезаурус англійською й французькою; спробуйте англійське слово).")
     for r in rows[:a.limit]:
-        n = con.execute("SELECT count(DISTINCT precis_id) FROM tezaurus_precis WHERE kod = ? OR kod LIKE ?",
+        n = con.execute("SELECT count(DISTINCT tp.precis_id) FROM tezaurus_precis tp JOIN precis p ON p.id = tp.precis_id "
+                        f"WHERE (tp.kod = ? OR tp.kod LIKE ?) AND {VYKL_SQL}",
                         (r["kod"], r["kod"] + ".%")).fetchone()[0]
         vidstup = ("  " * max((r["riven"] or 1) - (rows[0]["riven"] or 1), 0) + "· ") if re.fullmatch(r"\d+(\.\d+)*", q) else ""
         print(f"{vidstup}{r['kod']}  {r['shliakh_eng'] if not vidstup else r['nazva_eng']}  — précis: {n}")
@@ -423,7 +442,7 @@ def k_krainy(a):
     q = f"%{(a.slovo or '').lower()}%"
     for r in con.execute("SELECT k.*, (SELECT count(*) FROM precis p WHERE p.krajina = k.kod) n, "
                          "(SELECT max(data) FROM precis p WHERE p.krajina = k.kod) ost FROM krainy k "
-                         "WHERE lower(k.kod) LIKE ? OR lower(k.nazva_eng) LIKE ? OR lower(k.nazva_fra) LIKE ? "
+                         "WHERE k.kod NOT IN ('rus', 'blr') AND (lower(k.kod) LIKE ? OR lower(k.nazva_eng) LIKE ? OR lower(k.nazva_fra) LIKE ?) "
                          "ORDER BY k.kontynent, k.nazva_eng", (q, q, q)):
         print(f"{r['kod']}\t{r['nazva_eng']}\t{r['kontynent']}\tprécis: {r['n']}\tостаннє рішення: {data_ua(r['ost'])}")
 
@@ -433,7 +452,7 @@ def k_novi(a):
     poch = m.get("pochatok_dodano")
     if poch and a.z < poch:
         log(f"Увага: облік появи précis ведеться з {poch}; усе, що було на той день, має дату появи {poch}.")
-    rows = con.execute("SELECT * FROM precis WHERE dodano > ? ORDER BY dodano DESC, data DESC", (a.z,)).fetchall()
+    rows = con.execute(f"SELECT * FROM precis p WHERE dodano > ? AND {VYKL_SQL} ORDER BY dodano DESC, data DESC", (a.z,)).fetchall()
     riadky = [riadok(con, r) for r in rows]
     if a.vyvid:
         vyvesty(riadky, KOLONKY, a.vyvid)
@@ -456,6 +475,8 @@ def api_get(shliakh, dani=None):
 
 def k_zhyvo(a):
     kod = a.kod.strip()
+    if vykliuchenyi_kod(kod):
+        raise SystemExit(VYKL_POVIDOMLENNIA)
     if re.fullmatch(r"[0-9a-fA-F-]{36}", kod):
         pid = kod.lower()
     else:
@@ -470,6 +491,8 @@ def k_zhyvo(a):
             raise SystemExit(f"API не знайшов précis {kod}.")
         pid = zbig[0]["id"]
     d = api_get(f"precis/{pid}")
+    if vykliuchenyi_kod(d.get("referenceCode")) or vykliuchenyi_kod(str(d.get("country") or "")):
+        raise SystemExit(VYKL_POVIDOMLENNIA)
     tr = d.get("precisTranslations") or {}
     osn = tr.get("eng") or next(iter(tr.values()), {})
     karta = {
@@ -493,6 +516,8 @@ def k_zhyvo(a):
 def k_tekst(a):
     con, m = zjednannia()
     p = znaity(con, a.kod)
+    if p and vykliuchenyi_kod(p["krajina"]):
+        raise SystemExit(VYKL_POVIDOMLENNIA)
     if not p:
         raise SystemExit(f"У індексі немає {a.kod}.")
     pryiednaty_teksty(con)

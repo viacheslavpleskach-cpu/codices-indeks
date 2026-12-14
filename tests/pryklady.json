@@ -28,5 +28,17 @@
    "mistyt": ["дата не зазначена"], "ne_mistyt": ["01.01.1 "]},
   {"id": "P10", "nazva": "Помилка синтаксису FTS5 — зрозуміле повідомлення, не збій",
    "args": ["poshuk", "--tekst", "independence AND ("],
-   "mistyt": ["Помилка в запиті --tekst"], "ne_mistyt": ["Traceback"], "kod_vykhodu": 1}
+   "mistyt": ["Помилка в запиті --tekst"], "ne_mistyt": ["Traceback"], "kod_vykhodu": 1},
+  {"id": "P11", "nazva": "Виключені юрисдикції (Російська Федерація, Білорусь): немає у вибірці",
+   "args": ["poshuk", "--tekst", "judge* AND disciplin*", "--limit", "2000"],
+   "ne_mistyt": ["RUS-", "BLR-"], "min_znaideno": 30},
+  {"id": "P12", "nazva": "Виключені юрисдикції: картка не видається",
+   "args": ["kartka", "RUS-2008-2-002"],
+   "mistyt": ["виключено"], "ne_mistyt": ["Constitutional Court (Russia)", "Traceback"], "kod_vykhodu": 1},
+  {"id": "P13", "nazva": "Виключені юрисдикції: немає в переліку юрисдикцій",
+   "args": ["krainy"],
+   "mistyt": ["ukr\tUkraine\tEurope"], "ne_mistyt": ["rus\tRussia", "blr\tBelarus"]},
+  {"id": "P14", "nazva": "Виключені юрисдикції: --krajina лише з rus,blr — зупинка",
+   "args": ["poshuk", "--krajina", "rus,blr"],
+   "mistyt": ["виключено"], "kod_vykhodu": 1}
 ]

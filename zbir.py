@@ -43,12 +43,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.1.0"
+VERSIIA = "1.2.0"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
 UA = "SDI-research/1.0"
 INTERVAL = 1.0           # не частіше 1 запиту на секунду (від початку попереднього)
 SKHEMA_VERSIIA = 1
+# Юрисдикції, які проєкт СДІ повністю ігнорує (правило користувача від 14.12.2026): не збираються,
+# не потрапляють в індекс і повні тексти, навіть якщо їх явно вказано в --kraini.
+VYKLIUCHENI = frozenset({"rus", "blr"})  # Російська Федерація, Білорусь
 DZHERELO = ("CODICES, Європейська комісія «За демократію через право» (Венеційська комісія), "
             "Рада Європи — https://codices.coe.int")
 DZHERELO_ENG = ("CODICES, European Commission for Democracy through Law (Venice Commission), "
@@ -431,7 +434,11 @@ def main():
         tezaurus_vuzly(tezaurus_derevo)  # перевірка структури
 
         lichylnyky = yurysdyktsii()
-        kody = [k.strip() for k in a.kraini.split(",") if k.strip()] or sorted(lichylnyky)
+        kody = [k.strip().lower() for k in a.kraini.split(",") if k.strip()] or sorted(lichylnyky)
+        propushcheno = [k for k in kody if k in VYKLIUCHENI]
+        kody = [k for k in kody if k not in VYKLIUCHENI]
+        if propushcheno:
+            log(f"Виключені юрисдикції не збираються: {', '.join(propushcheno)}")
         log(f"Юрисдикцій із précis: {len(lichylnyky)}, précis за лічильниками сайту: {sum(lichylnyky.values())}; "
             f"збираю: {len(kody)}")
         ids_za_krainamy = {}
