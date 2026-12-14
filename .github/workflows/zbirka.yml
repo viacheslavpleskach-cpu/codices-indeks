@@ -2,9 +2,13 @@
 # і публікує його в релізі «indeks».
 # Автор: В'ячеслав Плескач
 # Картки зберігаються в кеші Actions між запусками; якщо за один запуск зібрано не все (ліміт часу),
-# процес сам запускає наступний. Реліз публікується лише тоді, коли індекс повний.
+# процес сам запускає наступний. Реліз публікується лише тоді, коли індекс повний і пройшов регресійні приклади
+# (tests/pryklady.json). Щосуботи — нові précis і тексти та поступове перезавантаження карток, старших за 90 днів
+# (до 1 500 за запуск: уся база оновлюється приблизно за квартал).
 name: Збірка індексу CODICES
 on:
+  schedule:
+    - cron: "41 3 * * 6"   # щосуботи 03:41 UTC (~05:41 за Києвом)
   workflow_dispatch:
     inputs:
       limit_khv:
@@ -35,8 +39,10 @@ jobs:
         id: zbir
         run: |
           set +e
+          onov="${{ inputs.onovyty_starshi || '0' }}"
+          [ "${{ github.event_name }}" = "schedule" ] && onov=90
           python3 -I zbir.py --kesh kesh --vykhid vykhid \
-            --limit-khv "${{ inputs.limit_khv || '320' }}" --onovyty-starshi "${{ inputs.onovyty_starshi || '0' }}"
+            --limit-khv "${{ inputs.limit_khv || '320' }}" --onovyty-starshi "$onov"
           echo "kod=$?" >> "$GITHUB_OUTPUT"
       - name: Кеш карток — зберегти
         if: always()
@@ -60,8 +66,12 @@ jobs:
           else
             echo "Новий кеш $novyi не знайдено — попередні не видаляю."
           fi
-      - name: Опублікувати реліз (індекс повний)
+      - name: Регресійні приклади (перед публікацією)
+        id: pryklady
         if: steps.zbir.outputs.kod == '0'
+        run: python3 -I tests/pryklady.py --indeks vykhid
+      - name: Опублікувати реліз (індекс повний)
+        if: steps.zbir.outputs.kod == '0' && steps.pryklady.outcome == 'success'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -82,6 +92,14 @@ jobs:
         run: |
           echo "Зібрано не все — запускаю наступний збір."
           gh workflow run zbirka.yml --ref "$GITHUB_REF_NAME" -f limit_khv="${{ inputs.limit_khv || '320' }}" -f onovyty_starshi=0
+      - name: Не дати GitHub вимкнути щотижневий розклад
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # У публічних репозиторіях GitHub вимикає розклад після 60 днів без активності; повторне ввімкнення через API.
+          gh api -X PUT "repos/$GH_REPO/actions/workflows/zbirka.yml/enable" && echo "Розклад увімкнено" || echo "Не вдалося підтвердити розклад"
       - name: Помилка збору
         if: steps.zbir.outputs.kod != '0' && steps.zbir.outputs.kod != '3'
         run: |

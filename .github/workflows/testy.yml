@@ -1,0 +1,17 @@
+# Офлайн-тести розбору текстів і дат (tests/test_rozbir.py) — після push у скрипти чи тести.
+# Автор: В'ячеслав Плескач
+name: Тести codices-indeks
+on:
+  push:
+    paths: ["*.py", "tests/**", ".github/workflows/testy.yml"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  testy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - name: Тести
+        run: python3 -I -m unittest discover -s tests -p "test_*.py" -v

@@ -29,7 +29,9 @@
 |---|---|
 | `zbir.py` | збирач: перелік précis за юрисдикціями, картки, тезаурус, повні тексти (`--movy-tekstiv eng,ukr`) → SQLite з FTS5 і `meta.json` |
 | `codices.py` | пошук в індексі (копія — у sdi-tools, скіл «praktyka-codices») |
-| `.github/workflows/zbirka.yml` | процес «Збірка індексу CODICES» (запуск вручну; щотижневе оновлення — згодом) |
+| `.github/workflows/zbirka.yml` | процес «Збірка індексу CODICES»: щосуботи 03:41 UTC і вручну; перед публікацією — регресійні приклади |
+| `tests/pryklady.json`, `tests/pryklady.py` | 10 регресійних прикладів (запити з відомим результатом) — перевірка індексу й `codices.py` |
+| `tests/test_rozbir.py`, `.github/workflows/testy.yml` | офлайн-тести розбору кодувань, HTML і дат — після кожного push у скрипти |
 
 Індекс — у релізі [`indeks`](https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/tag/indeks):
 `codices.sqlite.xz` (précis), `codices_teksty.sqlite.xz` (повні тексти; скрипт завантажує його лише тоді, коли потрібні тексти)
@@ -55,6 +57,13 @@
 python3 -I zbir.py --kesh kesh --vykhid vykhid --kraini ukr,lat   # пробний збір кількох юрисдикцій
 python3 -I zbir.py --kesh kesh --vykhid vykhid --limit-khv 320    # повний збір
 ```
+
+## Оновлення і перевірка
+
+- **Щосуботи** (03:41 UTC; GitHub може запускати розклад із запізненням) — новий перелік précis, картки нових, повні тексти нових і поступове перезавантаження карток, старших за 90 днів (до 1 500 за запуск — уся база оновлюється приблизно за квартал).
+- **Регресійні приклади** (`tests/pryklady.py`) проганяються на щойно зібраному індексі; якщо хоч один не пройшов, реліз не публікується, а запуск «червоний». Ті самі приклади — для перевірки змін `codices.py`:
+  `python3 -I tests/pryklady.py --indeks ~/.cache/codices [--skrypt <шлях до копії codices.py>]`.
+- У публічних репозиторіях GitHub вимикає розклад після 60 днів без активності; процес щоразу вмикає його знову через API.
 
 ## Схема індексу (версія 1)
 
