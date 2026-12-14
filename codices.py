@@ -2,6 +2,7 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
+Версія 1.4.0 (14.12.2026): конституції й закони (akty, akt, porivniannia, poshuk --de akty, kartka --akty)
 Версія 1.3.0 (14.12.2026): посилання на справи ЄСПЛ (команда espl, poshuk --espl, блок у kartka), українські назви
 рубрик тезауруса (пошук і вивід), французькі повні тексти (там, де немає англійського чи українського),
 novi --do / --tezaurus
@@ -25,6 +26,13 @@ novi --do / --tezaurus
   espl <номер заяви | назва | ECH-…> [--kontynent] [--z-espl] [--vyvid]
                                              précis, що посилаються на справу ЄСПЛ (за державою і датою)
   espl --naichastishi [--kontynent] [--limit] найчастіше цитовані справи ЄСПЛ
+  akty [--krajina] [--typ konstytutsiia|zakon] [--slovo]   перелік конституцій і законів (окрема БД, завантажується
+                                             при першій потребі; Україна — лише «npa-redaktsii»)
+  akt <юрисдикція | id> [--typ] [--stattia "83"] [--shukaty "фраза"] [--vyvid f.txt|f.xlsx]
+                                             текст конституції чи закону, статті або фрагментів
+  porivniannia --tezaurus <код> [--kontynent] [--vyvid r.xlsx]   статті конституцій з рубрикою — порівняльна таблиця
+  poshuk --de akty --tekst … [--krajina] [--kontynent] [--tezaurus] [--typ]   пошук у статтях конституцій і законів
+  kartka <код> --akty                        + статті конституції держави з тими самими рубриками
   zhyvo <код або id>                         картка напряму з API (якщо в індексі ще немає)
   tekst <код> [--mova eng|ukr|fra] [--shukaty "фраза"] [--kontekst 400] [--vyvid f.txt]
                                              повний текст рішення або фрагменти з контекстом
@@ -51,7 +59,7 @@ import textwrap
 import time
 import urllib.request
 
-VERSIIA = "1.3.0"
+VERSIIA = "1.4.0"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -157,6 +165,49 @@ def onovyty_teksty():
     os.replace(f_db_t() + ".tmp", f_db_t())
     os.remove(xz)
     open(mitka, "w").write(t.get("sha256_xz", ""))
+
+
+def f_db_a():
+    return os.path.join(KESH, "codices_akty.sqlite")
+
+
+def onovyty_akty():
+    """БД конституцій і законів (окремий файл релізу) — завантажити, якщо її немає або вона застаріла."""
+    m = lok_meta() or {}
+    t = m.get("akty")
+    if not t:
+        raise SystemExit("У поточному індексі немає конституцій і законів (реліз без codices_akty.sqlite.xz). "
+                         "Оновіть індекс (indeks --onovyty) або повторіть після найближчої збірки.")
+    mitka = os.path.join(KESH, ".akty_sha")
+    if os.path.exists(f_db_a()) and os.path.exists(mitka) and open(mitka).read().strip() == t.get("sha256_xz"):
+        return
+    log(f"Завантажую конституції й закони CODICES ({t.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)…")
+    xz = f_db_a() + ".xz"
+    zavantazhyty(f"{RELIZ}/codices_akty.sqlite.xz", xz)
+    h = hashlib.sha256()
+    with open(xz, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    if t.get("sha256_xz") and h.hexdigest() != t["sha256_xz"]:
+        os.remove(xz)
+        raise SystemExit("Файл конституцій і законів пошкоджено під час завантаження (SHA-256 не збігається) — повторіть пізніше.")
+    with lzma.open(xz, "rb") as fi, open(f_db_a() + ".tmp", "wb") as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
+    os.replace(f_db_a() + ".tmp", f_db_a())
+    os.remove(xz)
+    open(mitka, "w").write(t.get("sha256_xz", ""))
+
+
+def pryiednaty_akty(con):
+    onovyty_akty()
+    con.execute("ATTACH DATABASE ? AS a", (f"file:{f_db_a()}?mode=ro",))
+
+
+ZASTEREZHENNIA_AKTY = ("Тексти конституцій і законів — неофіційні переклади з CODICES; можуть не враховувати пізніших змін "
+                       "(«у CODICES з» — дата запису, а не чинності редакції; «зміни до» — найпізніший рік у примітках "
+                       "«Amended…»). Перед цитуванням звірити з офіційним джерелом держави. Конституцію і закони України — "
+                       "лише зі скіла «npa-redaktsii».")
+TYPY_AKTIV = {"konstytutsiia": "конституція", "zakon": "закон"}
 
 
 def pryiednaty_teksty(con):
@@ -379,6 +430,8 @@ KOLONKY = ["kod", "data", "krajina", "sud", "nomer", "nazva", "headnote", "tezau
 def k_poshuk(a):
     con, m = zjednannia()
     umovy, par = umovy_poshuku(a, con)
+    if a.de == "akty":
+        return poshuk_akty(a, con, m)
     if a.tekst and a.de == "povnyi":
         pryiednaty_teksty(con)
         mova_um = "AND tk.mova = ?" if a.mova_tekstu else ""
@@ -492,6 +545,27 @@ def k_kartka(a):
     d.update({"krajina_nazva": kr["nazva_eng"] if kr else p["krajina"], "pereklady": per, "tezaurus": tez,
               "pokazhchyk": pok, "povni": json.loads(p["povni_teksty"] or "[]"), "espl": espl})
     druk_kartky(d, a.mova, m)
+    if getattr(a, "akty", False):
+        k_kartka_akty(con, p, [k for k, _ in tez])
+
+
+def k_kartka_akty(con, p, kody):
+    """Статті конституції держави précis з тими самими рубриками тезауруса (за рубрикою, не за посиланням у рішенні)."""
+    if p["krajina"] == "ukr":
+        print("\nКонституцію України — лише зі скіла «npa-redaktsii».")
+        return
+    pryiednaty_akty(con)
+    if not kody:
+        return
+    u, par = umova_tezaurusu_vuzla(",".join(kody))
+    rows = con.execute(f"{SQL_VUZLY} WHERE k.krajina = ? AND k.typ = 'konstytutsiia' AND v.vyd = 'stattia' AND {u} "
+                       "ORDER BY v.poriadok", [p["krajina"]] + par).fetchall()
+    print("\nСтатті конституції цієї держави з тими самими рубриками (за рубрикою тезауруса, не за посиланням у рішенні):")
+    if not rows:
+        print("  немає (або статті не позначено рубриками)")
+    for r in rows[:15]:
+        print(f"  {r['nazva']} {r['tekst'][:300]}")
+    log(ZASTEREZHENNIA_AKTY)
 
 
 def k_tezaurus(a):
@@ -677,6 +751,217 @@ def api_get(shliakh, dani=None):
         return json.loads(r.read())
 
 
+def umovy_aktiv(a, alias="k"):
+    """Фільтри для актів: юрисдикція, континент, тип; виключені юрисдикції й Україна (npa-redaktsii) — завжди поза вибіркою."""
+    umovy = [f"{alias}.krajina NOT IN ({','.join(repr(x) for x in VYKLIUCHENI)}, 'ukr')"]
+    par = []
+    kr = [x.strip().lower() for x in (getattr(a, "krajina", None) or "").split(",") if x.strip()]
+    if "ukr" in kr:
+        log("Конституцію і закони України беруть лише зі скіла «npa-redaktsii» (не з CODICES) — Україну пропущено.")
+    if any(x in VYKLIUCHENI for x in kr):
+        log(VYKL_POVIDOMLENNIA)
+    kr = [x for x in kr if x not in VYKLIUCHENI and x != "ukr"]
+    if getattr(a, "krajina", None) and not kr:
+        raise SystemExit("Немає юрисдикцій для пошуку (див. повідомлення вище).")
+    if kr:
+        umovy.append(f"{alias}.krajina IN ({','.join('?' * len(kr))})")
+        par += kr
+    if getattr(a, "kontynent", None):
+        umovy.append(f"{alias}.krajina IN (SELECT kod FROM main.krainy WHERE lower(kontynent) LIKE ?)")
+        par.append(f"%{a.kontynent.lower()}%")
+    if getattr(a, "typ", None):
+        umovy.append(f"{alias}.typ = ?")
+        par.append(a.typ)
+    return umovy, par
+
+
+def umova_tezaurusu_vuzla(kody_str):
+    kody = [x.strip() for x in kody_str.split(",") if x.strip()]
+    u = "v.id IN (SELECT vuzol FROM a.vuzol_tezaurus WHERE " + " OR ".join("(kod = ? OR kod LIKE ?)" for _ in kody) + ")"
+    par = []
+    for k in kody:
+        par += [k, k + ".%"]
+    return u, par
+
+
+def nazva_krainy(con, kod):
+    r = con.execute("SELECT nazva_eng FROM main.krainy WHERE kod = ?", (kod,)).fetchone()
+    return r[0] if r and r[0] else kod
+
+
+def riadok_aktu(con, r, fragment=None):
+    tez = [x[0] for x in con.execute("SELECT kod FROM a.vuzol_tezaurus WHERE vuzol = ? ORDER BY kod", (r["vid"],))]
+    return {"krajina": r["krajina"], "derzhava": nazva_krainy(con, r["krajina"]), "typ": TYPY_AKTIV.get(r["typ"], r["typ"]),
+            "akt": r["akt_nazva"], "rozdil": r["rozdil"], "stattia": r["nazva"], "tekst": r["tekst"],
+            "fragment": fragment or "", "rubryky": "; ".join(rubryky(con, tez)), "u_codices_z": r["zmineno"] or "",
+            "zminy_do": r["rik_zmin"] or "", "url": r["url"]}
+
+
+KOLONKY_AKTY = ["derzhava", "krajina", "typ", "akt", "rozdil", "stattia", "tekst", "fragment", "rubryky", "u_codices_z",
+                "zminy_do", "url"]
+
+
+def druk_aktiv(riadky, povnyi_tekst=False):
+    krajina = None
+    for x in riadky:
+        if x["krajina"] != krajina:
+            krajina = x["krajina"]
+            print(f"\n{x['derzhava']} ({krajina}):")
+        print(f"  {x['typ']}: {x['akt'][:90]} | {x['stattia'] or '—'}"
+              f"{' | розділ: ' + x['rozdil'][:80] if x['rozdil'] else ''}")
+        t = x["fragment"] or x["tekst"]
+        print("     " + (t if povnyi_tekst else t[:400]).replace("\n", "\n     "))
+        if x["rubryky"]:
+            print(f"     рубрики: {x['rubryky'][:300]}")
+        print(f"     у CODICES з {x['u_codices_z'] or '—'}; зміни до: {x['zminy_do'] or 'не позначено'} | {x['url']}")
+
+
+SQL_VUZLY = ("SELECT v.id AS vid, v.*, k.krajina, k.typ, k.nazva AS akt_nazva, k.zmineno, k.rik_zmin, k.url "
+             "FROM a.vuzol v JOIN a.akt k ON k.id = v.akt_id")
+
+
+def poshuk_akty(a, con, m):
+    pryiednaty_akty(con)
+    umovy, par = umovy_aktiv(a)
+    umovy.append("v.vyd = 'stattia'")
+    if a.tezaurus:
+        u, p = umova_tezaurusu_vuzla(a.tezaurus)
+        umovy.append(u)
+        par += p
+    if a.tekst:
+        sql = (f"SELECT v.id AS vid, v.*, k.krajina, k.typ, k.nazva AS akt_nazva, k.zmineno, k.rik_zmin, k.url, "
+               f"snippet(vuzol_poshuk, 1, '[', ']', '…', 24) AS s FROM a.vuzol_poshuk JOIN a.vuzol v ON v.id = vuzol_poshuk.rowid "
+               f"JOIN a.akt k ON k.id = v.akt_id WHERE vuzol_poshuk MATCH ? AND {' AND '.join(umovy)} ORDER BY bm25(vuzol_poshuk)")
+        try:
+            rows = con.execute(sql, [a.tekst] + par).fetchall()
+        except sqlite3.OperationalError as e:
+            raise SystemExit(f"Помилка в запиті --tekst ({e}). Синтаксис FTS5: \"фраза\", AND, OR, NOT, NEAR(...), префікс*, дужки.")
+        riadky = [riadok_aktu(con, r, chystyi(r["s"])) for r in rows]
+    elif a.tezaurus or a.krajina:
+        rows = con.execute(f"{SQL_VUZLY} WHERE {' AND '.join(umovy)} ORDER BY k.krajina, k.typ, v.akt_id, v.poriadok", par).fetchall()
+        riadky = [riadok_aktu(con, r) for r in rows]
+    else:
+        raise SystemExit("--de akty: потрібен --tekst, --tezaurus або --krajina.")
+    vsogo = len(riadky)
+    if a.vyvid:
+        vyvesty(riadky, KOLONKY_AKTY, a.vyvid)
+    else:
+        druk_aktiv(riadky[:a.limit])
+    log(f"Знайдено статей: {vsogo}" + (f", показано {min(vsogo, a.limit)}" if not a.vyvid and vsogo > a.limit else "")
+        + f"; держав: {len({x['krajina'] for x in riadky})}")
+    log(ZASTEREZHENNIA_AKTY)
+    log(pidpys(m))
+
+
+def k_akty(a):
+    con, m = zjednannia()
+    pryiednaty_akty(con)
+    umovy, par = umovy_aktiv(a)
+    if a.slovo:
+        umovy.append("lower(k.nazva) LIKE ?")
+        par.append(f"%{a.slovo.lower()}%")
+    rows = con.execute(f"SELECT k.* FROM a.akt k WHERE {' AND '.join(umovy)} ORDER BY k.krajina, k.typ, k.nazva", par).fetchall()
+    for r in rows:
+        print(f"{r['krajina']}\t{nazva_krainy(con, r['krajina'])}\t{TYPY_AKTIV.get(r['typ'], r['typ'])}\t{r['nazva'][:90]}\t"
+              f"статей: {r['statei']}\tу CODICES з {r['zmineno'] or '—'}\tзміни до: {r['rik_zmin'] or 'не позначено'}\t{r['id']}")
+    log(f"Документів: {len(rows)}. {ZASTEREZHENNIA_AKTY}")
+
+
+def vybraty_akt(con, a):
+    q = a.kod.strip()
+    if re.fullmatch(r"[0-9a-fA-F-]{36}", q):
+        r = con.execute("SELECT * FROM a.akt WHERE id = ?", (q.lower(),)).fetchone()
+        if not r:
+            raise SystemExit(f"Документа {q} немає.")
+        if r["krajina"] in VYKLIUCHENI:
+            raise SystemExit(VYKL_POVIDOMLENNIA)
+        if r["krajina"] == "ukr":
+            raise SystemExit("Конституцію і закони України беруть лише зі скіла «npa-redaktsii», не з CODICES.")
+        return r
+    a.krajina = q
+    umovy, par = umovy_aktiv(a)
+    rows = con.execute(f"SELECT k.* FROM a.akt k WHERE {' AND '.join(umovy)} ORDER BY k.typ, k.statei DESC", par).fetchall()
+    if not rows:
+        raise SystemExit(f"Для «{q}» документів немає (akty — перелік).")
+    if len(rows) > 1:
+        log("Документів кілька — показано перший (найбільший); інші — за id:")
+        for r in rows[1:]:
+            log(f"  {r['id']}  {TYPY_AKTIV.get(r['typ'], r['typ'])}: {r['nazva'][:90]}")
+    return rows[0]
+
+
+def k_akt(a):
+    con, m = zjednannia()
+    pryiednaty_akty(con)
+    k = vybraty_akt(con, a)
+    umovy, par = ["v.akt_id = ?"], [k["id"]]
+    if a.stattia:
+        st = a.stattia.strip()
+        cyfra = re.sub(r"(?i)^(article|art\.?|стаття|ст\.?)\s*", "", st).strip(" .")
+        umovy.append("(lower(v.nazva) = lower(?) OR rtrim(lower(v.nazva), '. ') = lower(?) OR lower(v.nazva) LIKE lower(?) "
+                     "OR lower(v.nazva) LIKE lower(?))")
+        par += [st, cyfra, f"article {cyfra}", f"article {cyfra} %"]
+    rows = con.execute(f"{SQL_VUZLY} WHERE {' AND '.join(umovy)} ORDER BY v.poriadok", par).fetchall()
+    if a.stattia and not rows:
+        raise SystemExit(f"Статті «{a.stattia}» у документі не знайдено (номери — як у CODICES, напр. «83» чи «Article 94»).")
+    zag = (f"{nazva_krainy(con, k['krajina'])} — {k['nazva']} ({TYPY_AKTIV.get(k['typ'], k['typ'])}); у CODICES з "
+           f"{k['zmineno'] or '—'}; зміни до: {k['rik_zmin'] or 'не позначено'}; {k['url']}")
+    if a.shukaty:
+        fraza = a.shukaty.strip().strip('"').lower()
+        rows = [r for r in rows if fraza in f"{r['nazva']} {r['tekst']}".lower()]
+        if not rows:
+            raise SystemExit(f"«{a.shukaty}» у документі не знайдено.")
+    riadky = [riadok_aktu(con, r) for r in rows if r["vyd"] == "stattia" or a.stattia or not a.shukaty]
+    if a.vyvid:
+        if a.vyvid.endswith((".tsv", ".xlsx")):
+            vyvesty(riadky, KOLONKY_AKTY, a.vyvid)
+        else:
+            with open(a.vyvid, "w", encoding="utf-8") as f:
+                f.write(zag + "\n\n")
+                for r in rows:
+                    f.write((f"\n{r['nazva']}\n" if r["vyd"] == "rozdil" else f"{r['nazva']} ") + (r["tekst"] or "") + "\n")
+                f.write("\n" + ZASTEREZHENNIA_AKTY + "\n" + DZHERELO + "\n")
+            log(f"Записано: {a.vyvid}")
+    else:
+        print(zag)
+        for r in rows:
+            if r["vyd"] == "rozdil":
+                print(f"\n== {r['nazva']} ==" + (f"  [{r['prymitka']}]" if r["prymitka"] else ""))
+                if r["tekst"]:
+                    print(r["tekst"])
+            else:
+                tez = rubryky(con, [x[0] for x in con.execute("SELECT kod FROM a.vuzol_tezaurus WHERE vuzol = ?", (r["vid"],))])
+                print(f"\n{r['nazva']}" + (f"  [{r['prymitka']}]" if r["prymitka"] else ""))
+                print(r["tekst"])
+                if tez:
+                    print("   рубрики: " + "; ".join(tez))
+    log(ZASTEREZHENNIA_AKTY)
+    log(pidpys(m))
+
+
+def k_porivniannia(a):
+    con, m = zjednannia()
+    pryiednaty_akty(con)
+    umovy, par = umovy_aktiv(a)
+    umovy.append("v.vyd = 'stattia'")
+    u, p = umova_tezaurusu_vuzla(a.tezaurus)
+    umovy.append(u)
+    par += p
+    rows = con.execute(f"{SQL_VUZLY} WHERE {' AND '.join(umovy)} ORDER BY k.krajina, k.typ, v.akt_id, v.poriadok", par).fetchall()
+    riadky = [riadok_aktu(con, r) for r in rows]
+    if a.vyvid:
+        vyvesty(riadky, KOLONKY_AKTY, a.vyvid)
+    else:
+        druk_aktiv(riadky, povnyi_tekst=a.povnyi)
+    derzhavy = sorted({x["derzhava"] for x in riadky})
+    log(f"Порівняння за рубрикою {a.tezaurus}: держав {len(derzhavy)}, статей {len(riadky)}"
+        + (f" ({', '.join(derzhavy[:25])}{' …' if len(derzhavy) > 25 else ''})" if derzhavy else ""))
+    log("Рубрики тезауруса є лише в частини статей (≈ 10 %): держави без позначених статей тут не з'являються — "
+        "доповнюйте пошуком poshuk --de akty --tekst.")
+    log(ZASTEREZHENNIA_AKTY)
+    log(pidpys(m))
+
+
 def k_zhyvo(a):
     kod = a.kod.strip()
     if vykliuchenyi_kod(kod):
@@ -780,7 +1065,9 @@ def main():
     s = sp.add_parser("poshuk")
     s.add_argument("--tekst")
     s.add_argument("--pole", help="nazva,headnote,summary,pokazhchyk,tezaurus")
-    s.add_argument("--de", choices=["precis", "povnyi"], default="precis", help="де шукати --tekst: précis чи повні тексти")
+    s.add_argument("--de", choices=["precis", "povnyi", "akty"], default="precis",
+                   help="де шукати --tekst: précis, повні тексти рішень чи статті конституцій і законів")
+    s.add_argument("--typ", choices=["konstytutsiia", "zakon"], help="з --de akty: лише конституції чи лише закони")
     s.add_argument("--mova-tekstu", choices=["eng", "ukr", "fra"], help="мова повного тексту (з --de povnyi)")
     s.add_argument("--krajina")
     s.add_argument("--kontynent")
@@ -796,6 +1083,7 @@ def main():
     s.set_defaults(f=k_poshuk)
     s = sp.add_parser("kartka")
     s.add_argument("kod")
+    s.add_argument("--akty", action="store_true", help="додати статті конституції держави з тими самими рубриками")
     s.add_argument("--mova", default="eng", choices=["eng", "fra"])
     s.set_defaults(f=k_kartka)
     s = sp.add_parser("tezaurus")
@@ -826,6 +1114,27 @@ def main():
     s.add_argument("--kontekst", type=int, default=400)
     s.add_argument("--vyvid")
     s.set_defaults(f=k_tekst)
+    s = sp.add_parser("akty")
+    s.add_argument("--krajina")
+    s.add_argument("--kontynent")
+    s.add_argument("--typ", choices=["konstytutsiia", "zakon"])
+    s.add_argument("--slovo", help="частина назви документа")
+    s.set_defaults(f=k_akty)
+    s = sp.add_parser("akt")
+    s.add_argument("kod", help="код юрисдикції (lat) або id документа з akty")
+    s.add_argument("--typ", choices=["konstytutsiia", "zakon"], default="konstytutsiia")
+    s.add_argument("--stattia", help="номер статті, як у CODICES: «83», «Article 94»")
+    s.add_argument("--shukaty", help="лише статті з цією фразою")
+    s.add_argument("--vyvid", help="файл .txt (текст) або .tsv/.xlsx (таблиця статей)")
+    s.set_defaults(f=k_akt, kontynent=None)
+    s = sp.add_parser("porivniannia")
+    s.add_argument("--tezaurus", required=True)
+    s.add_argument("--kontynent")
+    s.add_argument("--krajina")
+    s.add_argument("--typ", choices=["konstytutsiia", "zakon"])
+    s.add_argument("--povnyi", action="store_true", help="на екрані — повний текст статей")
+    s.add_argument("--vyvid")
+    s.set_defaults(f=k_porivniannia)
     s = sp.add_parser("zhyvo")
     s.add_argument("kod")
     s.add_argument("--mova", default="eng", choices=["eng", "fra"])

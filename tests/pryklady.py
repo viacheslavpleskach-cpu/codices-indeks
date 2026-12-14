@@ -2,6 +2,7 @@
 """Регресійні приклади індексу CODICES і скрипта codices.py.
 
 Автор: В'ячеслав Плескач
+Версія 1.2.0 (14.12.2026): БД конституцій і законів (codices_akty.sqlite) — якщо є в теці індексу.
 Версія 1.1.0 (14.12.2026): лічильник результатів задається в прикладі (поле lichylnyk, типово «Знайдено: N»)
 
 Проганяє запити з tests/pryklady.json через codices.py на заданому індексі й перевіряє:
@@ -27,15 +28,19 @@ TUT = os.path.dirname(os.path.abspath(__file__))
 
 def pidhotuvaty_kesh(indeks, tymch):
     """Тимчасова тека кешу codices.py з посиланнями на файли індексу — щоб скрипт не звертався до релізу."""
-    for f in ("codices.sqlite", "codices_teksty.sqlite", "meta.json"):
+    for f in ("codices.sqlite", "codices_teksty.sqlite", "meta.json", "codices_akty.sqlite"):
         dzh = os.path.join(indeks, f)
         if not os.path.exists(dzh):
+            if f == "codices_akty.sqlite":
+                continue  # конституції й закони — необов'язкові (P19–P20 тоді не пройдуть)
             raise SystemExit(f"У теці {indeks} немає {f}")
         os.symlink(os.path.abspath(dzh), os.path.join(tymch, f))
     open(os.path.join(tymch, ".perevireno"), "w").close()
     meta = json.load(open(os.path.join(indeks, "meta.json"), encoding="utf-8"))
     with open(os.path.join(tymch, ".teksty_sha"), "w") as f:
         f.write((meta.get("teksty") or {}).get("sha256_xz", ""))
+    with open(os.path.join(tymch, ".akty_sha"), "w") as f:
+        f.write((meta.get("akty") or {}).get("sha256_xz", ""))
 
 
 def main():

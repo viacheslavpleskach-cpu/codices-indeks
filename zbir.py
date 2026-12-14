@@ -2,6 +2,7 @@
 """Збирач індексу CODICES (précis конституційних і міжнародних судів, Венеційська комісія Ради Європи).
 
 Автор: В'ячеслав Плескач
+Версія 1.4.0 (14.12.2026): конституції й закони — окрема БД codices_akty.sqlite (крок akty; --bez-aktiv — пропустити).
 Версія 1.3.0 (14.12.2026): схема індексу 2 — посилання précis на справи ЄСПЛ (espl_posylannia), українські назви
 рубрик тезауруса (dovidnyky/tezaurus_ukr.csv → tezaurus.nazva_ukr), французькі повні тексти там, де немає
 англійського чи українського (--movy-zapasni), час появи précis (dodano) і novi.json для сповіщень.
@@ -51,7 +52,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.3.0"
+VERSIIA = "1.4.0"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
 UA = "SDI-research/1.0"
@@ -701,6 +702,215 @@ CREATE VIRTUAL TABLE tekst_poshuk USING fts5(tekst, content='tekst', content_row
             "sha256_xz": hashlib.sha256(open(xz, "rb").read()).hexdigest()}
 
 
+# ---------- конституції й закони (6.6) ----------
+# GET /constitution — перелік усіх конституцій (останні версії, без тексту); GET /constitution/{constitutionId} —
+# документ: розділи (constitutionStructure) і статті (constitutionArticles) з перекладами і рубриками тезауруса на рівні
+# статті. GET /law?page=N — закони сторінками по 20 разом зі структурою (lawStructures: плоский перелік вузлів із
+# parentId); рубрик тезауруса в законах немає. Увага: x-Pagination.totalPages занижене на 1 — гортаємо, доки є записи.
+# validityDate — дата запису чи оновлення документа в CODICES, а не дата чинності редакції (крок 0, 14.12.2026);
+# про редакцію свідчать примітки «Amended on …». Мова — англійська (рішення власника 6.6); документи без англійського
+# тексту не беруться. Конституцію і закони України скрипт codices.py не видає (джерело — «npa-redaktsii»).
+SAIT_AKT = "https://codices.coe.int/codices/documents/{}/{}"
+KLIUCHI_KONST_SPYSOK = {"constitutionId", "version", "validityDate", "country", "constitutionTranslations"}
+KLIUCHI_KONST = {"constitutionId", "nodes", "country", "constitutionTranslations"}
+KLIUCHI_ZAKON = {"id", "country", "lawStructures", "lawTranslations"}
+
+
+def shliakh_aktu(kesh, cid):
+    return os.path.join(kesh, "akty", "konst", cid + ".json.gz")
+
+
+def zibraty_akty(kesh, termin):
+    """Перелік конституцій, документи (лише нові чи змінені за validityDate/version) і всі закони. → (spysok, zakony, povnyi)"""
+    spysok = zapyt("constitution")
+    if not isinstance(spysok, list) or not spysok:
+        raise ZminaAPI("СТОП: змінилася структура відповіді API (constitution)")
+    for x in spysok:
+        perevir(x, KLIUCHI_KONST_SPYSOK, "constitution")
+    spysok = [x for x in spysok if (x.get("country") or "").lower() not in VYKLIUCHENI]
+    f_stan = os.path.join(kesh, "akty", "stan.json")
+    stan = json.load(open(f_stan, encoding="utf-8")) if os.path.exists(f_stan) else {}
+    zavant, povnyi = 0, True
+    for x in spysok:
+        cid = x["constitutionId"]
+        pidpys = f"{x.get('version')}|{x.get('validityDate')}"
+        if os.path.exists(shliakh_aktu(kesh, cid)) and stan.get(cid) == pidpys:
+            continue
+        if time.monotonic() > termin:
+            povnyi = False
+            log("Ліміт часу: конституції — зупинено")
+            break
+        d = zapyt(f"constitution/{cid}")
+        if d is None:
+            continue
+        perevir(d, KLIUCHI_KONST, f"constitution/{cid}")
+        f = shliakh_aktu(kesh, cid)
+        os.makedirs(os.path.dirname(f), exist_ok=True)
+        with gzip.open(f + ".tmp", "wt", encoding="utf-8") as fo:
+            json.dump(d, fo, ensure_ascii=False)
+        os.replace(f + ".tmp", f)
+        stan[cid] = pidpys
+        zavant += 1
+    os.makedirs(os.path.dirname(f_stan), exist_ok=True)
+    json.dump(stan, open(f_stan, "w", encoding="utf-8"))
+    zakony, storinka = [], 0
+    while povnyi:
+        d = zapyt(f"law?page={storinka}")
+        if not isinstance(d, dict) or "item2" not in d:
+            raise ZminaAPI("СТОП: змінилася структура відповіді API (law)")
+        if not d["item2"]:
+            break
+        for z in d["item2"]:
+            perevir(z, KLIUCHI_ZAKON, "law")
+        zakony += d["item2"]
+        storinka += 1
+        if storinka > 200:
+            raise ZminaAPI("СТОП: API законів повертає записи без кінця (понад 200 сторінок)")
+    zakony = [z for z in zakony if (z.get("country") or "").lower() not in VYKLIUCHENI]
+    log(f"Конституції: {len(spysok)} (завантажено нових чи змінених: {zavant}); закони: {len(zakony)}")
+    return spysok, zakony, povnyi
+
+
+SKHEMA_AKTY = """
+CREATE TABLE meta(kliuch TEXT PRIMARY KEY, znachennia TEXT);
+CREATE TABLE akt(id TEXT PRIMARY KEY, typ TEXT, krajina TEXT, nazva TEXT, prymitka TEXT, versiia INTEGER,
+  ostannia INTEGER, zmineno TEXT, rik_zmin TEXT, movy TEXT, statei INTEGER, url TEXT);
+CREATE TABLE vuzol(id INTEGER PRIMARY KEY, akt_id TEXT, vuzol_id TEXT, batko TEXT, riven INTEGER, poriadok INTEGER,
+  vyd TEXT, rozdil TEXT, nazva TEXT, tekst TEXT, prymitka TEXT);
+CREATE TABLE vuzol_tezaurus(vuzol INTEGER, kod TEXT, PRIMARY KEY(vuzol, kod));
+CREATE INDEX i_akt_krajina ON akt(krajina, typ);
+CREATE INDEX i_vuzol_akt ON vuzol(akt_id, poriadok);
+CREATE INDEX i_vt_kod ON vuzol_tezaurus(kod);
+CREATE VIRTUAL TABLE vuzol_poshuk USING fts5(nazva, tekst, content='vuzol', content_rowid='id',
+  tokenize='unicode61 remove_diacritics 2');
+"""
+
+
+def _ch(t):
+    return espl_chystyi(t or "").strip()
+
+
+def _rik_zmin(*teksty):
+    """Найпізніший рік у примітках «Amended on …» / «as amended …» — орієнтир редакції (не дата чинності)."""
+    roky = []
+    for t in teksty:
+        for m in re.finditer(r"(?i)amend\w*[^\n]{0,300}", t or ""):
+            roky += re.findall(r"\b(?:19|20)\d{2}\b", m.group(0))
+    return max(roky) if roky else None
+
+
+def pobuduvaty_akty(kesh, vykhid, spysok, zakony):
+    os.makedirs(vykhid, exist_ok=True)
+    db = os.path.join(vykhid, "codices_akty.sqlite")
+    if os.path.exists(db):
+        os.remove(db)
+    con = sqlite3.connect(db)
+    con.executescript(SKHEMA_AKTY)
+    lich = {"konstytutsii": 0, "zakony": 0, "statei": 0, "z_rubrykamy": 0, "bez_eng": []}
+
+    def vuzol(akt_id, vid, batko, riven, por, vyd, rozdil, nazva, tekst, prym, tez=()):
+        rid = con.execute("INSERT INTO vuzol(akt_id, vuzol_id, batko, riven, poriadok, vyd, rozdil, nazva, tekst, prymitka) "
+                          "VALUES(?,?,?,?,?,?,?,?,?,?)", (akt_id, vid, batko, riven, por, vyd, rozdil, nazva, tekst, prym)).lastrowid
+        con.execute("INSERT INTO vuzol_poshuk(rowid, nazva, tekst) VALUES(?,?,?)", (rid, nazva, tekst))
+        for k in tez:
+            con.execute("INSERT OR IGNORE INTO vuzol_tezaurus VALUES(?,?)", (rid, k))
+        return rid
+
+    for x in spysok:
+        f = shliakh_aktu(kesh, x["constitutionId"])
+        if not os.path.exists(f):
+            continue
+        with gzip.open(f, "rt", encoding="utf-8") as fi:
+            d = json.load(fi)
+        tr = (d.get("constitutionTranslations") or {}).get("eng") or {}
+        cid = d["constitutionId"]
+        por, statei, prymitky = [0], [0], [tr.get("titleNote") or ""]
+
+        def obkhid(vuzly, batko, riven, shliakh):
+            for n in sorted(vuzly, key=lambda v: v.get("order") or 0):
+                cs = n.get("constitutionStructure") or {}
+                st = (cs.get("constitutionStructureTranslations") or {}).get("eng") or {}
+                nazva = _ch(st.get("title"))
+                prymitky.append(st.get("note") or "")
+                novyi = f"{shliakh} / {nazva}" if shliakh and nazva else (nazva or shliakh)
+                por[0] += 1
+                vuzol(cid, cs.get("constitutionNodeId") or n.get("id"), batko, riven, por[0], "rozdil", shliakh, nazva,
+                      _ch(st.get("text")), _ch(st.get("note")))
+                for s in sorted(cs.get("constitutionArticles") or [], key=lambda v: v.get("order") or 0):
+                    at = (s.get("constitutionArticleTranslations") or {}).get("eng")
+                    if not at:
+                        continue
+                    por[0] += 1
+                    statei[0] += 1
+                    prymitky.append(at.get("note") or "")
+                    tez = [t.get("indexNumber") for t in s.get("thesaurus") or [] if t.get("indexNumber")]
+                    lich["z_rubrykamy"] += bool(tez)
+                    vuzol(cid, s.get("id"), cs.get("constitutionNodeId"), riven + 1, por[0], "stattia", novyi,
+                          _ch(at.get("title")), _ch(at.get("text")), _ch(at.get("note")), tez)
+                obkhid(n.get("children") or [], cs.get("constitutionNodeId"), riven + 1, novyi)
+
+        obkhid(d.get("nodes") or [], None, 0, "")
+        if not statei[0]:
+            con.execute("DELETE FROM vuzol WHERE akt_id = ?", (cid,))
+            lich["bez_eng"].append(f"{d.get('country')}: {_ch(((d.get('constitutionTranslations') or {}).get('fra') or tr).get('title'))[:80]}")
+            continue
+        con.execute("INSERT INTO akt VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (
+            cid, "konstytutsiia", (d.get("country") or "").lower(), _ch(tr.get("title")), _ch(tr.get("titleNote") or tr.get("text")),
+            d.get("version"), int(bool(d.get("isLastVersion"))), (d.get("validityDate") or "")[:10], _rik_zmin(*prymitky),
+            ",".join(d.get("languages") or []), statei[0], SAIT_AKT.format("constitution", cid)))
+        lich["konstytutsii"] += 1
+        lich["statei"] += statei[0]
+
+    for z in zakony:
+        tr = (z.get("lawTranslations") or {}).get("eng") or {}
+        vuzly = z.get("lawStructures") or []
+        if not tr and not any((v.get("lawStructureTranslations") or {}).get("eng") for v in vuzly):
+            lich["bez_eng"].append(f"{z.get('country')} (закон): {z.get('id')}")
+            continue
+        nazvy = {v["id"]: _ch(((v.get("lawStructureTranslations") or {}).get("eng") or {}).get("title")) for v in vuzly}
+        batky = {v["id"]: v.get("parentId") for v in vuzly}
+
+        def shliakh(vid):
+            ch, b, i = [], batky.get(vid), 0
+            while b and b in nazvy and i < 20:
+                ch.append(nazvy[b])
+                b, i = batky.get(b), i + 1
+            return " / ".join(reversed([c for c in ch if c]))
+
+        statei = 0
+        for i, v in enumerate(sorted(vuzly, key=lambda v: (v.get("index") or 0, v.get("order") or 0)), 1):
+            t = (v.get("lawStructureTranslations") or {}).get("eng") or {}
+            tekst = _ch(t.get("text"))
+            vyd = "stattia" if tekst else "rozdil"
+            statei += vyd == "stattia"
+            vuzol(z["id"], v["id"], v.get("parentId"), v.get("level") or 0, i, vyd, shliakh(v["id"]), _ch(t.get("title")),
+                  tekst, _ch(t.get("note")))
+        con.execute("INSERT INTO akt VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (
+            z["id"], "zakon", (z.get("country") or "").lower(), _ch(tr.get("title")), _ch(tr.get("note")), None, 1, None,
+            _rik_zmin(tr.get("note"), tr.get("header")), ",".join(z.get("languages") or []), statei,
+            SAIT_AKT.format("law", z["id"])))
+        lich["zakony"] += 1
+        lich["statei"] += statei
+    zibrano = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    meta = {"zibrano": zibrano, **lich, "dzherelo": DZHERELO,
+            "prymitka": ("Тексти конституцій і законів — неофіційні переклади з CODICES; можуть не враховувати пізніших змін "
+                         "(дата в CODICES — дата запису, не чинності редакції); перед цитуванням звірити з офіційним "
+                         "джерелом держави. Україна — лише «npa-redaktsii».")}
+    for k, v in meta.items():
+        con.execute("INSERT INTO meta VALUES(?,?)", (k, json.dumps(v, ensure_ascii=False)))
+    con.commit()
+    con.execute("INSERT INTO vuzol_poshuk(vuzol_poshuk) VALUES('optimize')")
+    con.commit()
+    con.execute("VACUUM")
+    con.close()
+    xz = db + ".xz"
+    with open(db, "rb") as fi, lzma.open(xz, "wb", preset=6) as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
+    meta.update({"rozmir": os.path.getsize(db), "rozmir_xz": os.path.getsize(xz),
+                 "sha256_xz": hashlib.sha256(open(xz, "rb").read()).hexdigest()})
+    return meta
+
+
 def main():
     ap = argparse.ArgumentParser(description="Збирач індексу CODICES")
     ap.add_argument("--kesh", default="kesh", help="тека кешу карток (зберігається між запусками)")
@@ -712,6 +922,7 @@ def main():
     ap.add_argument("--onovyty-maks", type=int, default=1500, help="не більше стількох оновлень за запуск")
     ap.add_argument("--bez-indeksu", action="store_true", help="лише збір у кеш")
     ap.add_argument("--movy-tekstiv", default="eng,ukr", help="мови повних текстів через кому (порожньо — без текстів)")
+    ap.add_argument("--bez-aktiv", action="store_true", help="не збирати конституції й закони (codices_akty.sqlite)")
     ap.add_argument("--movy-zapasni", default="fra",
                     help="мови повних текстів, які беруться лише тоді, коли тексту основними мовами немає (порожньо — ні)")
     a = ap.parse_args()
@@ -813,6 +1024,10 @@ def main():
             nemaie = set(nem)
             brak_t = [sh for sh in shliakhy if sh not in nemaie and not os.path.exists(shliakh_tekstu(a.kesh, sh))]
             log(f"Завантажено текстів: {zt}; бракує: {len(brak_t)}; немає на сайті: {len(nemaie)}")
+        akty = None
+        if not a.bez_aktiv and not a.kraini:
+            akty = zibraty_akty(a.kesh, termin) if not zupyneno else ([], [], False)
+            zupyneno = zupyneno or not akty[2]
         povnyi = not zupyneno and zalyshok == 0 and not brak_t and not a.kraini
         if a.bez_indeksu:
             return 0 if povnyi else 3
@@ -829,6 +1044,13 @@ def main():
             t = meta["teksty"]
             log(f"Повні тексти: {t['kilkist']} {t['movy']}, {t['rozmir'] / 1e6:.1f} МБ, xz {t['rozmir_xz'] / 1e6:.1f} МБ; "
                 f"бракує: {t['brakuie']}; час {time.monotonic() - t0:.0f} с")
+        if akty and akty[2]:
+            meta["akty"] = pobuduvaty_akty(a.kesh, a.vykhid, akty[0], akty[1])
+            with open(os.path.join(a.vykhid, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=1)
+            k = meta["akty"]
+            log(f"Конституції й закони: {k['konstytutsii']} + {k['zakony']}, статей {k['statei']}, "
+                f"{k['rozmir'] / 1e6:.1f} МБ, xz {k['rozmir_xz'] / 1e6:.1f} МБ; без англійського тексту: {len(k['bez_eng'])}")
         return 0 if meta["povnyi"] or a.kraini else 3
     except ZminaAPI as e:
         log(str(e))

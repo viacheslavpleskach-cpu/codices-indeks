@@ -6,7 +6,8 @@
 **CODICES** Венеційської комісії Ради Європи. Індекс шукає за юрисдикцією, датою рішення, рубрикою
 тезауруса (назви рубрик — також українською), алфавітним покажчиком, текстом précis (англійською й французькою),
 текстом рішень (повні тексти англійською й українською, а французькою — для рішень, яких немає цими мовами)
-і посиланнями на справи Європейського суду з прав людини. Ним користується
+і посиланнями на справи Європейського суду з прав людини, а також тексти конституцій і законів (переважно про
+конституційні суди) у перекладі CODICES — для порівняльного аналізу норм. Ним користується
 скіл «praktyka-codices» плагіна [sdi-tools](https://github.com/viacheslavpleskach-cpu/sdi-tools).
 
 ## Джерело й умови використання
@@ -26,6 +27,8 @@
 - **Український переклад назв рубрик тезауруса** (`dovidnyky/tezaurus_ukr.csv`) — неофіційний, зроблений
   власником ресурсу; оригінальні англійські й французькі назви не змінюються.
   *The Ukrainian translation of thesaurus headings is unofficial and made by the owner of this repository.*
+- **Конституції й закони** (`codices_akty.sqlite`) — неофіційні переклади з CODICES; можуть не враховувати пізніших
+  змін. Перед цитуванням звіряти з офіційним джерелом держави.
 - **Посилання на справи ЄСПЛ** (`espl_posylannia`) розпізнано автоматично з полів précis; це допоміжні дані,
   а не частина CODICES.
 
@@ -42,15 +45,17 @@ Précis і рішення **Російської Федерації (`rus`) і �
 | Файл | Призначення |
 |---|---|
 | `zbir.py` | збирач: перелік précis за юрисдикціями, картки, тезаурус, повні тексти (`--movy-tekstiv eng,ukr`, запасні `--movy-zapasni fra`) → SQLite з FTS5, `meta.json` і `novi.json`; посилання на ЄСПЛ, українські назви рубрик |
+| `tests/test_akty.py` | офлайн-тест побудови БД конституцій і законів |
 | `dovidnyky/tezaurus_ukr.csv` | українські назви 807 рубрик тезауруса: `kod;nazva_eng;nazva_ukr;pereviriv;data;nazva_eng_povna` (`pereviriv` — `власник` або `Claude`; `nazva_eng_povna` — повна англійська назва, де API віддає її обрізаною, напр. «limits for instituting proceedings» замість «Time-limits for instituting proceedings») |
 | `codices.py` | пошук в індексі (копія — у sdi-tools, скіл «praktyka-codices») |
 | `.github/workflows/zbirka.yml` | процес «Збірка індексу CODICES»: щосуботи 03:41 UTC і вручну; перед публікацією — регресійні приклади |
-| `tests/pryklady.json`, `tests/pryklady.py` | 18 регресійних прикладів (запити з відомим результатом) — перевірка індексу й `codices.py` |
+| `tests/pryklady.json`, `tests/pryklady.py` | 20 регресійних прикладів (запити з відомим результатом) — перевірка індексу й `codices.py` |
 | `tests/test_rozbir.py`, `tests/test_espl.py`, `.github/workflows/testy.yml` | офлайн-тести розбору кодувань, HTML, дат, посилань на ЄСПЛ, запасних мов текстів і тезауруса — після кожного push у скрипти |
 
 Індекс — у релізі [`indeks`](https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/tag/indeks):
 `codices.sqlite.xz` (précis), `codices_teksty.sqlite.xz` (повні тексти; скрипт завантажує його лише тоді, коли потрібні тексти)
-, `meta.json` (дата збору, кількість précis і текстів, повнота, SHA-256) і `novi.json` (précis, що з'явилися
+, `codices_akty.sqlite.xz` (конституції й закони; завантажується лише для команд `akty`, `akt`,
+`porivniannia`, `poshuk --de akty`, `kartka --akty`), `meta.json` (дата збору, кількість précis і текстів, повнота, SHA-256) і `novi.json` (précis, що з'явилися
 за останні 60 днів, з рубриками — для сповіщень).
 
 ## Збір
@@ -82,6 +87,24 @@ python3 -I zbir.py --kesh kesh --vykhid vykhid --limit-khv 320    # повний
   `python3 -I tests/pryklady.py --indeks ~/.cache/codices [--skrypt <шлях до копії codices.py>]`.
 - У публічних репозиторіях GitHub вимикає розклад після 60 днів без активності; процес щоразу вмикає його знову через API.
 
+## Конституції й закони
+
+- `GET /constitution` — перелік конституцій (170 документів, лише останні версії, 108 юрисдикцій; разом із
+  міжнародними актами — Загальна декларація прав людини тощо); `GET /constitution/{constitutionId}` — документ:
+  розділи й статті з перекладами (англійська — у 150, французька — в 84) і рубриками тезауруса **на рівні статті**
+  (≈ 13 % статей, 636 рубрик). `GET /law?page=N` — 114 законів (здебільшого про конституційні суди) сторінками
+  по 20 разом із вузлами; рубрик у законах немає. `x-Pagination.totalPages` занижене на 1 — збирач гортає, доки є записи.
+- `validityDate` — дата запису чи оновлення документа в CODICES (у більшості — січень–березень 2024 р., перенесення
+  на новий сайт), **а не дата чинності редакції**. Про редакцію свідчать примітки «Amended on …» — у БД це `rik_zmin`
+  (найпізніший рік у примітках; позначено в 63 з 170 конституцій).
+- Щотижня береться перелік конституцій (1 запит), а документ перезавантажується лише тоді, коли змінилися `version`
+  чи `validityDate`; закони — усі (6 запитів).
+- Мова — англійська; документи без англійського тексту (20 конституцій, переважно франкомовних держав, і 17 законів)
+  не беруться. Російська Федерація й Білорусь — не беруться. Україну `codices.py` не видає: джерело —
+  «npa-redaktsii».
+- Сторінка документа на сайті — `https://codices.coe.int/codices/documents/constitution/<constitutionId>`
+  (`…/law/<id>`) — за маршрутами коду сайту.
+
 ## Посилання на ЄСПЛ
 
 Під час побудови індексу `zbir.py` розбирає посилання précis на справи ЄСПЛ: перш за все поле «Cross-references»
@@ -99,6 +122,7 @@ CODICES [ECH-…] доповнюється номером заяви й назв
 | `precis` | id, код CODICES (`kod`), юрисдикція, суд, палата, дата рішення, номер, офіційна публікація, мови précis, дата зміни на сайті, дата появи в індексі (`dodano`: перший збір — `2026-12-14`, з версії 1.3.0 — `РРРР-ММ-ДДTГГ:ХХ` UTC), посилання, шляхи повних текстів |
 | `pereklad` | précis кожною мовою: назва, headnote, summary, додаткова інформація, перехресні посилання, покажчик і тезаурус текстом |
 | `tezaurus` | дерево тезауруса: код, батьківський код, рівень, назви англійською й французькою, повний шлях; `nazva_ukr`, `shliakh_ukr` — неофіційні українські назви |
+| `codices_akty.sqlite`: `akt`, `vuzol`, `vuzol_tezaurus`, `vuzol_poshuk` | конституції й закони: документ (тип, юрисдикція, назва, версія, дата в CODICES, `rik_zmin`, мови, кількість статей, посилання), вузли (розділ чи стаття, батьківський вузол, рівень, порядок, шлях розділів, номер, текст, примітка), рубрики статей, FTS5 |
 | `espl_posylannia` | посилання précis на справи ЄСПЛ: précis, номер заяви (`28541/95`; кілька — окремими рядками), назва справи, дата, код CODICES [ECH-…], спосіб розпізнавання (`blok` / `tekst`), вихідний рядок |
 | `tezaurus_precis`, `pokazhchyk` | рубрики тезауруса précis; ланцюжки алфавітного покажчика |
 | `krainy` | юрисдикції: назви, континент, кількість précis на сайті |
@@ -119,6 +143,11 @@ python3 -I codices.py espl 28541/95              # précis, що посилаю�
 python3 -I codices.py espl --naichastishi --kontynent Europe
 python3 -I codices.py poshuk --espl 76639/11 --kontynent Europe
 python3 -I codices.py tekst FRA-2026-1-003 --mova fra --shukaty "décision"
+python3 -I codices.py akty --krajina ger                       # конституції й закони держави
+python3 -I codices.py akt lat --stattia 83                     # стаття конституції
+python3 -I codices.py porivniannia --tezaurus 4.7.4.1.6 --kontynent Europe --vyvid r.xlsx
+python3 -I codices.py poshuk --de akty --tekst '"Judicial Council"' --kontynent Europe
+python3 -I codices.py kartka LAT-2016-1-002 --akty              # + статті конституції з тими самими рубриками
 python3 -I codices.py poshuk --de povnyi --tekst 'NEAR(judge disciplinary, 5)' --mova-tekstu eng
 python3 -I codices.py tekst LAT-2016-1-002 --shukaty "independence of the court"
 python3 -I codices.py zhyvo UKR-2020-3-018      # картка напряму з API

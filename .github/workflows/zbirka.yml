@@ -1,5 +1,6 @@
 # Збирає індекс CODICES (précis конституційних і міжнародних судів, повні тексти рішень англійською й українською,
-# французькою — де немає цих мов) і публікує його в релізі «indeks» разом із meta.json і novi.json.
+# французькою — де немає цих мов), конституції й закони (codices_akty.sqlite) і публікує їх у релізі «indeks»
+# разом із meta.json і novi.json.
 # Автор: В'ячеслав Плескач
 # Картки зберігаються в кеші Actions між запусками; якщо за один запуск зібрано не все (ліміт часу),
 # процес сам запускає наступний. Реліз публікується лише тоді, коли індекс повний і пройшов регресійні приклади
@@ -82,6 +83,7 @@ jobs:
           fi
           fajly="vykhid/codices.sqlite.xz vykhid/novi.json vykhid/meta.json"
           [ -f vykhid/codices_teksty.sqlite.xz ] && fajly="vykhid/codices_teksty.sqlite.xz $fajly"
+          [ -f vykhid/codices_akty.sqlite.xz ] && fajly="vykhid/codices_akty.sqlite.xz $fajly"
           gh release upload indeks $fajly --clobber
           python3 -c "import json;m=json.load(open('vykhid/meta.json'));print('Опубліковано:',m['precis'],'précis, зібрано',m['zibrano'])"
       - name: Продовжити наступним запуском (зібрано не все)

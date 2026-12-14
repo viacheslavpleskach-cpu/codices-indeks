@@ -52,5 +52,11 @@
    "mistyt": ["— фрагмент 1", "повний текст (fra)", "écision"], "ne_mistyt": ["�", "Ã©", "â€"]},
   {"id": "P18", "nazva": "Нові précis з фільтром рубрики (облік появи — з 14.12.2026)",
    "args": ["novi", "--z", "2026-12-14", "--do", "2026-12-15", "--tezaurus", "4.7.4.1.6.2"],
-   "mistyt": ["ROM-2012-1-001", "Дисциплінарна відповідальність"], "lichylnyk": "Нових précis з .*: (\\d+)", "min_znaideno": 30}
+   "mistyt": ["ROM-2012-1-001", "Дисциплінарна відповідальність"], "lichylnyk": "Нових précis з .*: (\\d+)", "min_znaideno": 30},
+  {"id": "P19", "nazva": "Конституції: стаття конституції Латвії (ст. 83 — незалежність суддів)",
+   "args": ["akt", "lat", "--stattia", "83"],
+   "mistyt": ["Satversme", "Judges shall be independent", "5.3.13.14", "неофіційні переклади"]},
+  {"id": "P20", "nazva": "Конституції: порівняння за рубрикою 4.7.4.1.6 (статус суддів), Європа",
+   "args": ["porivniannia", "--tezaurus", "4.7.4.1.6", "--kontynent", "Europe"],
+   "mistyt": ["Germany", "Poland", "Lithuania"], "ne_mistyt": ["Russia", "Belarus", "(ukr)"], "lichylnyk": "держав (\\d+)", "min_znaideno": 15}
 ]
