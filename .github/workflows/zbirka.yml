@@ -1,0 +1,70 @@
+# Збирає індекс CODICES (précis конституційних і міжнародних судів) і публікує його в релізі «indeks».
+# Автор: В'ячеслав Плескач
+# Картки зберігаються в кеші Actions між запусками; якщо за один запуск зібрано не все (ліміт часу),
+# процес сам запускає наступний. Реліз публікується лише тоді, коли індекс повний.
+name: Збірка індексу CODICES
+on:
+  workflow_dispatch:
+    inputs:
+      limit_khv:
+        description: "Ліміт часу на завантаження карток, хв"
+        default: "320"
+      onovyty_starshi:
+        description: "Перезавантажити картки, старші за N днів (0 — ні)"
+        default: "0"
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: zbirka
+  cancel-in-progress: false
+jobs:
+  zbirka:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - name: Кеш карток — відновити
+        uses: actions/cache/restore@v4
+        with:
+          path: kesh
+          key: codices-kesh-${{ github.run_id }}
+          restore-keys: codices-kesh-
+      - name: Збір
+        id: zbir
+        run: |
+          set +e
+          python3 -I zbir.py --kesh kesh --vykhid vykhid \
+            --limit-khv "${{ inputs.limit_khv || '320' }}" --onovyty-starshi "${{ inputs.onovyty_starshi || '0' }}"
+          echo "kod=$?" >> "$GITHUB_OUTPUT"
+      - name: Кеш карток — зберегти
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: kesh
+          key: codices-kesh-${{ github.run_id }}
+      - name: Опублікувати реліз (індекс повний)
+        if: steps.zbir.outputs.kod == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh release view indeks >/dev/null 2>&1; then
+            gh release create indeks --title "Індекс CODICES" --target "$GITHUB_SHA" \
+              --notes "Індекс précis CODICES (SQLite + FTS5) для скрипта codices.py. Джерело: CODICES, Венеційська комісія, Рада Європи — https://codices.coe.int. Некомерційна неофіційна копія для освітніх і дослідницьких цілей; комерційне використання заборонено. Умови — README."
+          fi
+          gh release upload indeks vykhid/codices.sqlite.xz vykhid/meta.json --clobber
+          python3 -c "import json;m=json.load(open('vykhid/meta.json'));print('Опубліковано:',m['precis'],'précis, зібрано',m['zibrano'])"
+      - name: Продовжити наступним запуском (зібрано не все)
+        if: steps.zbir.outputs.kod == '3'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          echo "Зібрано не все — запускаю наступний збір."
+          gh workflow run zbirka.yml --ref "$GITHUB_REF_NAME" -f limit_khv="${{ inputs.limit_khv || '320' }}" -f onovyty_starshi=0
+      - name: Помилка збору
+        if: steps.zbir.outputs.kod != '0' && steps.zbir.outputs.kod != '3'
+        run: |
+          echo "Збір завершився з кодом ${{ steps.zbir.outputs.kod }} (2 — змінилася структура API або помилка запитів; див. журнал кроку «Збір»)."
+          exit 1
