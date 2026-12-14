@@ -524,6 +524,8 @@ def druk_kartky(d, mova, m=None, z_api=False):
 
 
 def k_kartka(a):
+    if vykliuchenyi_kod(a.kod):  # з індексу після збірки 1.2.0+ їх немає взагалі — відповідь та сама
+        raise SystemExit(VYKL_POVIDOMLENNIA)
     con, m = zjednannia()
     p = znaity(con, a.kod)
     if p and vykliuchenyi_kod(p["krajina"]):
@@ -1003,6 +1005,8 @@ def k_zhyvo(a):
 
 
 def k_tekst(a):
+    if vykliuchenyi_kod(a.kod):  # з індексу після збірки 1.2.0+ їх немає взагалі — відповідь та сама
+        raise SystemExit(VYKL_POVIDOMLENNIA)
     con, m = zjednannia()
     p = znaity(con, a.kod)
     if p and vykliuchenyi_kod(p["krajina"]):
