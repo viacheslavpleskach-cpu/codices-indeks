@@ -2,14 +2,16 @@
 """Збирач індексу CODICES (précis конституційних і міжнародних судів, Венеційська комісія Ради Європи).
 
 Автор: В'ячеслав Плескач
-Версія 1.0.0 (14.12.2026)
+Версія 1.1.0 (14.12.2026): повні тексти рішень (англійською й українською) в окремій БД codices_teksty.sqlite
 
 Що робить:
   1. Перелік юрисдикцій і précis — POST /api/search за кожною юрисдикцією сторінками по 100.
   2. Картки — GET /api/precis/{id}; у кеш (gzip) іде лише потрібне: без опису суду і службового
      блоку precisStatus (там дані користувачів сайту).
   3. Довідник тезауруса — GET /api/thesaurus.
-  4. Індекс SQLite з FTS5 і meta.json будуються з кешу.
+  4. Повні тексти рішень мовами --movy-tekstiv (типово eng,ukr) — GET /api/staticFiles/<шлях із картки>;
+     сирий HTML у кеш (gzip), у БД — очищений текст.
+  5. Індекс SQLite з FTS5 (codices.sqlite), БД повних текстів (codices_teksty.sqlite) і meta.json — з кешу.
 
 Правила запитів: не більше 1 запиту на секунду (пауза рахується від початку попереднього запиту),
 User-Agent без даних власника, повтор на помилках, кеш — повторно картки не завантажуються
@@ -28,17 +30,20 @@ import argparse
 import datetime as dt
 import gzip
 import hashlib
+import html
 import json
 import lzma
 import os
+import re
 import shutil
 import sqlite3
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
-VERSIIA = "1.0.0"
+VERSIIA = "1.1.0"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
 UA = "SDI-research/1.0"
@@ -77,7 +82,7 @@ def perevir(obj, kliuchi, de):
         raise ZminaAPI(f"СТОП: змінилася структура відповіді API ({de}): немає ключів {sorted(brak)}")
 
 
-def zapyt(shliakh, dani=None, sprob=4):
+def zapyt(shliakh, dani=None, sprob=4, syryi=False):
     url = f"{API}/{shliakh}"
     tilo = json.dumps(dani).encode() if dani is not None else None
     zag = {"User-Agent": UA, "Accept": "application/json"}
@@ -94,7 +99,7 @@ def zapyt(shliakh, dani=None, sprob=4):
                 syri = v.read()
             stat["zapyty"] += 1
             stat["bajty"] += len(syri)
-            return json.loads(syri)
+            return syri if syryi else json.loads(syri)
         except urllib.error.HTTPError as e:
             if e.code == 404:
                 return None
@@ -293,6 +298,106 @@ def pobuduvaty(kesh, vykhid, ids_za_krainamy, krainy_dovidnyk, lichylnyky, tezau
     return meta
 
 
+# ---------- повні тексти ----------
+MOVY_KYRYLYTSI = ("ukr", "rus", "bul", "srb", "mkd", "blr")
+
+
+def dekoduvaty(b, mova):
+    """Кодування файлів CODICES: <meta charset> ненадійний (українські файли позначено windows-1252,
+    а насправді windows-1251), тому: BOM → UTF-8, якщо валідний → windows-1251 для кирилиці, інакше windows-1252."""
+    if b[:3] == b"\xef\xbb\xbf":
+        return b[3:].decode("utf-8", "replace")
+    if b[:2] in (b"\xff\xfe", b"\xfe\xff"):
+        return b.decode("utf-16", "replace")
+    try:
+        return b.decode("utf-8")
+    except UnicodeDecodeError:
+        return b.decode("cp1251" if mova in MOVY_KYRYLYTSI else "cp1252", "replace")
+
+
+def tekst_z_html(t):
+    t = re.sub(r"(?is)<(script|style|head)\b.*?</\1>", " ", t)
+    t = re.sub(r"(?is)<!--.*?-->", " ", t)
+    t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"(?i)<br\s*/?>", "\n", t)
+    t = re.sub(r"(?i)</(p|div|h[1-6]|li|tr|table|blockquote)>", "\n\n", t)
+    t = re.sub(r"(?i)</t[dh]>", " \t ", t)
+    t = re.sub(r"<[^>]+>", " ", t)
+    t = html.unescape(t).replace("\xa0", " ")
+    t = re.sub(r"[ \t]+", " ", t)
+    t = re.sub(r" *\n *", "\n", t)
+    return re.sub(r"\n{2,}", "\n\n", t).strip()
+
+
+def tekst_zapysy(kesh, ids, movy):
+    """(precis_id, kod, mova, shliakh) для повних текстів потрібних мов."""
+    zapysy = []
+    for pid in ids:
+        d = chytaty_kartku(kesh, pid)
+        if not d:
+            continue
+        for ft in d.get("fullTexts") or []:
+            for mova, t in (ft.get("fullTextTranslations") or {}).items():
+                if mova in movy and t.get("filePath"):
+                    zapysy.append((pid, d.get("referenceCode"), mova, t["filePath"].replace("\\", "/").lower()))
+    return zapysy
+
+
+def shliakh_tekstu(kesh, sh):
+    return os.path.join(kesh, "teksty", sh + ".gz")
+
+
+def zavantazhyty_tekst(kesh, sh):
+    b = zapyt("staticFiles/" + urllib.parse.quote(sh), syryi=True)
+    if b is None:
+        return False
+    f = shliakh_tekstu(kesh, sh)
+    os.makedirs(os.path.dirname(f), exist_ok=True)
+    with gzip.open(f + ".tmp", "wb") as fo:
+        fo.write(b)
+    os.replace(f + ".tmp", f)
+    return True
+
+
+def pobuduvaty_teksty(kesh, vykhid, zapysy, nemaie):
+    db = os.path.join(vykhid, "codices_teksty.sqlite")
+    if os.path.exists(db):
+        os.remove(db)
+    con = sqlite3.connect(db)
+    con.executescript("""
+CREATE TABLE tekst(id INTEGER PRIMARY KEY, precis_id TEXT, kod TEXT, mova TEXT, shliakh TEXT, tekst TEXT);
+CREATE INDEX i_tekst_kod ON tekst(kod);
+CREATE INDEX i_tekst_precis ON tekst(precis_id);
+CREATE VIRTUAL TABLE tekst_poshuk USING fts5(tekst, content='tekst', content_rowid='id',
+  tokenize='unicode61 remove_diacritics 2');
+""")
+    movy, brak = {}, 0
+    for pid, kod, mova, sh in zapysy:
+        f = shliakh_tekstu(kesh, sh)
+        if not os.path.exists(f):
+            brak += 0 if sh in nemaie else 1
+            continue
+        with gzip.open(f, "rb") as fi:
+            t = tekst_z_html(dekoduvaty(fi.read(), mova))
+        if not t:
+            continue
+        rid = con.execute("INSERT INTO tekst(precis_id, kod, mova, shliakh, tekst) VALUES(?,?,?,?,?)",
+                          (pid, kod, mova, sh, t)).lastrowid
+        con.execute("INSERT INTO tekst_poshuk(rowid, tekst) VALUES(?,?)", (rid, t))
+        movy[mova] = movy.get(mova, 0) + 1
+    con.commit()
+    con.execute("INSERT INTO tekst_poshuk(tekst_poshuk) VALUES('optimize')")
+    con.commit()
+    con.execute("VACUUM")
+    con.close()
+    xz = db + ".xz"
+    with open(db, "rb") as fi, lzma.open(xz, "wb", preset=6) as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
+    return {"kilkist": sum(movy.values()), "movy": movy, "brakuie": brak, "nemaie_na_saiti": len(nemaie),
+            "rozmir": os.path.getsize(db), "rozmir_xz": os.path.getsize(xz),
+            "sha256_xz": hashlib.sha256(open(xz, "rb").read()).hexdigest()}
+
+
 def main():
     ap = argparse.ArgumentParser(description="Збирач індексу CODICES")
     ap.add_argument("--kesh", default="kesh", help="тека кешу карток (зберігається між запусками)")
@@ -303,6 +408,7 @@ def main():
                     help="перезавантажити картки, старші за N днів (0 — ні)")
     ap.add_argument("--onovyty-maks", type=int, default=1500, help="не більше стількох оновлень за запуск")
     ap.add_argument("--bez-indeksu", action="store_true", help="лише збір у кеш")
+    ap.add_argument("--movy-tekstiv", default="eng,ukr", help="мови повних текстів через кому (порожньо — без текстів)")
     a = ap.parse_args()
     t0 = time.monotonic()
     termin = t0 + a.limit_khv * 60
@@ -365,15 +471,52 @@ def main():
                 log(f"  картки: {i}/{len(brak) + len(stari)}, {time.monotonic() - t0:.0f} с")
         json.dump({"_pochatok": pochatok, **dodano}, open(f_dod, "w", encoding="utf-8"))
         zalyshok = sum(1 for p in vsi if not os.path.exists(shliakh_kartky(a.kesh, p)))
-        povnyi = not zupyneno and zalyshok == 0 and not a.kraini
         log(f"Завантажено карток: {zrobleno} (не знайдено на сервері: {znykly}); бракує: {zalyshok}; "
             f"запитів усього: {stat['zapyty']}, {stat['bajty'] / 1e6:.0f} МБ, повторів: {stat['povtory']}")
+
+        # повні тексти (лише після всіх карток; відсутні на сайті — у переліку, повтор через 30 днів)
+        movy = [m.strip() for m in a.movy_tekstiv.split(",") if m.strip()]
+        zapysy, nemaie, brak_t = [], set(), []
+        if movy:
+            f_nem = os.path.join(a.kesh, "teksty_nemaie.json")
+            nem = json.load(open(f_nem, encoding="utf-8")) if os.path.exists(f_nem) else {}
+            mezha_nem = (dt.date.today() - dt.timedelta(days=30)).isoformat()
+            nem = {k: v for k, v in nem.items() if v >= mezha_nem}
+            zapysy = tekst_zapysy(a.kesh, vsi, movy)
+            shliakhy = list(dict.fromkeys(z[3] for z in zapysy))
+            brak_t = [sh for sh in shliakhy if sh not in nem and not os.path.exists(shliakh_tekstu(a.kesh, sh))]
+            log(f"Повні тексти ({','.join(movy)}): {len(shliakhy)}; у кеші: {len(shliakhy) - len(brak_t) - len(nem)}; "
+                f"завантажити: {len(brak_t)}; немає на сайті: {len(nem)}")
+            zt = 0
+            for i, sh in enumerate(brak_t, 1):
+                if zupyneno or time.monotonic() > termin:
+                    zupyneno = True
+                    log(f"Ліміт часу: тексти зупинено після {zt}")
+                    break
+                if not zavantazhyty_tekst(a.kesh, sh):
+                    nem[sh] = dt.date.today().isoformat()
+                zt += 1
+                if i % 500 == 0:
+                    log(f"  тексти: {i}/{len(brak_t)}, {time.monotonic() - t0:.0f} с")
+            json.dump(nem, open(f_nem, "w", encoding="utf-8"))
+            nemaie = set(nem)
+            brak_t = [sh for sh in shliakhy if sh not in nemaie and not os.path.exists(shliakh_tekstu(a.kesh, sh))]
+            log(f"Завантажено текстів: {zt}; бракує: {len(brak_t)}; немає на сайті: {len(nemaie)}")
+        povnyi = not zupyneno and zalyshok == 0 and not brak_t and not a.kraini
         if a.bez_indeksu:
             return 0 if povnyi else 3
         meta = pobuduvaty(a.kesh, a.vykhid, ids_za_krainamy, dovidnyk, lichylnyky, tezaurus_derevo,
                           dodano, povnyi, pochatok)
         log(f"Індекс: {meta['precis']} précis, {meta['rozmir'] / 1e6:.1f} МБ, xz {meta['rozmir_xz'] / 1e6:.1f} МБ; "
             f"повний: {meta['povnyi']}; час {time.monotonic() - t0:.0f} с")
+        if movy:
+            meta["teksty"] = pobuduvaty_teksty(a.kesh, a.vykhid, zapysy, nemaie)
+            meta["teksty"]["movy_zboru"] = movy
+            with open(os.path.join(a.vykhid, "meta.json"), "w", encoding="utf-8") as f:
+                json.dump(meta, f, ensure_ascii=False, indent=1)
+            t = meta["teksty"]
+            log(f"Повні тексти: {t['kilkist']} {t['movy']}, {t['rozmir'] / 1e6:.1f} МБ, xz {t['rozmir_xz'] / 1e6:.1f} МБ; "
+                f"бракує: {t['brakuie']}; час {time.monotonic() - t0:.0f} с")
         return 0 if meta["povnyi"] or a.kraini else 3
     except ZminaAPI as e:
         log(str(e))

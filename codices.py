@@ -2,7 +2,7 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
-Версія 1.0.0 (14.12.2026)
+Версія 1.1.0 (14.12.2026): повні тексти рішень — команда tekst і poshuk --de povnyi
 
 Індекс (SQLite + FTS5) збирає репозиторій viacheslavpleskach-cpu/codices-indeks і публікує в релізі
 «indeks»; скрипт сам завантажує його в ~/.cache/codices (CODICES_CACHE) і далі працює локально.
@@ -18,9 +18,12 @@
   krainy [слово]                             юрисдикції з кількістю précis
   novi --z РРРР-ММ-ДД                        précis, що з'явилися в індексі після дати
   zhyvo <код або id>                         картка напряму з API (якщо в індексі ще немає)
+  tekst <код> [--mova eng|ukr] [--shukaty "фраза"] [--kontekst 400] [--vyvid f.txt]
+                                             повний текст рішення або фрагменти з контекстом
+                                             (БД повних текстів завантажується окремо, при першій потребі)
 
 Фільтри poshuk: --tekst (FTS5: "фраза", AND, OR, NOT, префікс*), --pole (nazva, headnote, summary,
-pokazhchyk, tezaurus), --krajina ukr,lat, --kontynent Europe, --vid/--do (дата рішення),
+pokazhchyk, tezaurus), --de precis|povnyi (де шукати --tekst), --krajina ukr,lat, --kontynent Europe, --vid/--do (дата рішення),
 --tezaurus 4.7.4.1.6 (з підрубриками), --pokazhchyk "слово", --sud "слово", --mova eng|fra, --limit.
 """
 import argparse
@@ -38,7 +41,7 @@ import textwrap
 import time
 import urllib.request
 
-VERSIIA = "1.0.0"
+VERSIIA = "1.1.0"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -59,6 +62,10 @@ def f_db():
 
 def f_meta():
     return os.path.join(KESH, "meta.json")
+
+
+def f_db_t():
+    return os.path.join(KESH, "codices_teksty.sqlite")
 
 
 def lok_meta():
@@ -109,6 +116,38 @@ def onovyty(prymusovo=False, tykho=False):
     return True
 
 
+def onovyty_teksty():
+    """БД повних текстів (окремий файл релізу) — завантажити, якщо її немає або вона застаріла."""
+    m = lok_meta() or {}
+    t = m.get("teksty")
+    if not t:
+        raise SystemExit("У поточному індексі немає повних текстів (реліз без codices_teksty.sqlite.xz). "
+                         "Повні тексти — за посиланням із команди kartka.")
+    mitka = os.path.join(KESH, ".teksty_sha")
+    if os.path.exists(f_db_t()) and os.path.exists(mitka) and open(mitka).read().strip() == t.get("sha256_xz"):
+        return
+    log(f"Завантажую повні тексти CODICES ({t.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)…")
+    xz = f_db_t() + ".xz"
+    zavantazhyty(f"{RELIZ}/codices_teksty.sqlite.xz", xz)
+    h = hashlib.sha256()
+    with open(xz, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    if t.get("sha256_xz") and h.hexdigest() != t["sha256_xz"]:
+        os.remove(xz)
+        raise SystemExit("Файл повних текстів пошкоджено під час завантаження (SHA-256 не збігається) — повторіть пізніше.")
+    with lzma.open(xz, "rb") as fi, open(f_db_t() + ".tmp", "wb") as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
+    os.replace(f_db_t() + ".tmp", f_db_t())
+    os.remove(xz)
+    open(mitka, "w").write(t.get("sha256_xz", ""))
+
+
+def pryiednaty_teksty(con):
+    onovyty_teksty()
+    con.execute("ATTACH DATABASE ? AS t", (f"file:{f_db_t()}?mode=ro",))
+
+
 def vik(m):
     try:
         z = dt.datetime.fromisoformat(m["zibrano"].replace("Z", "+00:00"))
@@ -147,6 +186,8 @@ def chystyi(t):
 
 
 def data_ua(d):
+    if not d or d.startswith("0001"):
+        return "дата не зазначена"
     try:
         return dt.date.fromisoformat(d).strftime("%d.%m.%Y")
     except Exception:  # noqa: BLE001
@@ -258,7 +299,23 @@ KOLONKY = ["kod", "data", "krajina", "sud", "nomer", "nazva", "headnote", "tezau
 def k_poshuk(a):
     con, m = zjednannia()
     umovy, par = umovy_poshuku(a, con)
-    if a.tekst:
+    if a.tekst and a.de == "povnyi":
+        pryiednaty_teksty(con)
+        mova_um = "AND tk.mova = ?" if a.mova_tekstu else ""
+        sql = (f"SELECT p.*, tk.mova AS m, bm25(tekst_poshuk) AS r, snippet(tekst_poshuk, 0, '[', ']', '…', 24) AS s "
+               f"FROM t.tekst_poshuk JOIN t.tekst tk ON tk.id = tekst_poshuk.rowid JOIN precis p ON p.id = tk.precis_id "
+               f"WHERE tekst_poshuk MATCH ? {mova_um} {''.join(' AND ' + u for u in umovy)} ORDER BY r")
+        try:
+            rows = con.execute(sql, [a.tekst] + ([a.mova_tekstu] if a.mova_tekstu else []) + par).fetchall()
+        except sqlite3.OperationalError as e:
+            raise SystemExit(f"Помилка в запиті --tekst ({e}). Синтаксис FTS5: \"фраза\", AND, OR, NOT, NEAR(...), префікс*, дужки.")
+        bachyv, vybir = set(), []
+        for r in rows:
+            if r["id"] in bachyv:
+                continue
+            bachyv.add(r["id"])
+            vybir.append((r, f"[{r['m']}] " + chystyi(r["s"])))
+    elif a.tekst:
         q = a.tekst
         if a.pole:
             q = f"{{{' '.join(a.pole.split(','))}}} : ({q})"
@@ -355,7 +412,7 @@ def k_tezaurus(a):
     for r in rows[:a.limit]:
         n = con.execute("SELECT count(DISTINCT precis_id) FROM tezaurus_precis WHERE kod = ? OR kod LIKE ?",
                         (r["kod"], r["kod"] + ".%")).fetchone()[0]
-        vidstup = "  " * max((r["riven"] or 1) - 1, 0) if re.fullmatch(r"\d+(\.\d+)*", q) else ""
+        vidstup = ("  " * max((r["riven"] or 1) - (rows[0]["riven"] or 1), 0) + "· ") if re.fullmatch(r"\d+(\.\d+)*", q) else ""
         print(f"{vidstup}{r['kod']}  {r['shliakh_eng'] if not vidstup else r['nazva_eng']}  — précis: {n}")
     if len(rows) > a.limit:
         log(f"Показано {a.limit} з {len(rows)} рубрик (--limit)")
@@ -433,6 +490,57 @@ def k_zhyvo(a):
     druk_kartky(karta, a.mova, z_api=True)
 
 
+def k_tekst(a):
+    con, m = zjednannia()
+    p = znaity(con, a.kod)
+    if not p:
+        raise SystemExit(f"У індексі немає {a.kod}.")
+    pryiednaty_teksty(con)
+    rows = con.execute("SELECT * FROM t.tekst WHERE precis_id = ? ORDER BY mova", (p["id"],)).fetchall()
+    if a.mova:
+        rows = [r for r in rows if r["mova"] == a.mova] or rows
+    if not rows:
+        povni = json.loads(p["povni_teksty"] or "[]")
+        raise SystemExit(f"Повного тексту англійською чи українською для {p['kod']} в індексі немає. "
+                         + ("Є іншими мовами: " + "; ".join(f"{x['mova']}: https://codices.coe.int/api/staticFiles/{x['shliakh']}"
+                                                          for x in povni) if povni else "На сайті повного тексту немає."))
+    r = rows[0]
+    zag = (f"{p['kod']} — {p['sud']}, рішення від {data_ua(p['data'])} № {p['nomer']}; повний текст ({r['mova']}): "
+           f"https://codices.coe.int/api/staticFiles/{r['shliakh']}")
+    t = r["tekst"]
+    if a.shukaty:
+        slova = [w for w in re.findall(r"\w+", a.shukaty.lower()) if w]
+        fraza = a.shukaty.strip().strip('"').lower()
+        tl = t.lower()
+        mistsia = [mt.start() for mt in re.finditer(re.escape(fraza), tl)]
+        if not mistsia and slova:
+            mistsia = [mt.start() for mt in re.finditer(re.escape(slova[0]), tl)
+                       if all(w in tl[max(0, mt.start() - a.kontekst): mt.start() + a.kontekst] for w in slova)]
+        print(zag)
+        if not mistsia:
+            print(f"«{a.shukaty}» у тексті не знайдено (пошук без урахування регістру; спробуйте окремі слова).")
+            return
+        ost = -1
+        n = 0
+        for poz in mistsia:
+            if poz < ost:
+                continue
+            n += 1
+            poch = max(t.rfind("\n", 0, max(0, poz - a.kontekst)) + 1, ost)
+            kin = t.find("\n", poz + a.kontekst)
+            kin = len(t) if kin < 0 else kin
+            ost = kin
+            print(f"\n— фрагмент {n} (символ {poz}) —\n{t[poch:kin].strip()}")
+        log(f"Збігів: {len(mistsia)}, показано фрагментів: {n}")
+    elif a.vyvid:
+        open(a.vyvid, "w", encoding="utf-8").write(zag + "\n\n" + t + "\n\n" + DZHERELO + "\n")
+        log(f"Записано: {a.vyvid} ({len(t)} символів)")
+    else:
+        print(zag + "\n")
+        print(t)
+    log(pidpys(m))
+
+
 def main():
     ap = argparse.ArgumentParser(description="Пошук в індексі CODICES", formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog=textwrap.dedent(__doc__))
@@ -443,6 +551,8 @@ def main():
     s = sp.add_parser("poshuk")
     s.add_argument("--tekst")
     s.add_argument("--pole", help="nazva,headnote,summary,pokazhchyk,tezaurus")
+    s.add_argument("--de", choices=["precis", "povnyi"], default="precis", help="де шукати --tekst: précis чи повні тексти")
+    s.add_argument("--mova-tekstu", choices=["eng", "ukr"], help="мова повного тексту (з --de povnyi)")
     s.add_argument("--krajina")
     s.add_argument("--kontynent")
     s.add_argument("--vid")
@@ -469,6 +579,13 @@ def main():
     s.add_argument("--z", required=True)
     s.add_argument("--vyvid")
     s.set_defaults(f=k_novi)
+    s = sp.add_parser("tekst")
+    s.add_argument("kod")
+    s.add_argument("--mova", choices=["eng", "ukr"])
+    s.add_argument("--shukaty")
+    s.add_argument("--kontekst", type=int, default=400)
+    s.add_argument("--vyvid")
+    s.set_defaults(f=k_tekst)
     s = sp.add_parser("zhyvo")
     s.add_argument("kod")
     s.add_argument("--mova", default="eng", choices=["eng", "fra"])

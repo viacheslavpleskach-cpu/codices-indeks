@@ -4,7 +4,8 @@
 
 Некомерційний індекс précis (стислих викладів рішень) конституційних і міжнародних судів із бази
 **CODICES** Венеційської комісії Ради Європи. Індекс шукає за юрисдикцією, датою рішення, рубрикою
-тезауруса, алфавітним покажчиком і текстом précis (англійською й французькою). Ним користується
+тезауруса, алфавітним покажчиком, текстом précis (англійською й французькою) і текстом рішень
+(повні тексти англійською й українською). Ним користується
 скіл «praktyka-codices» плагіна [sdi-tools](https://github.com/viacheslavpleskach-cpu/sdi-tools).
 
 ## Джерело й умови використання
@@ -26,12 +27,13 @@
 
 | Файл | Призначення |
 |---|---|
-| `zbir.py` | збирач: перелік précis за юрисдикціями, картки, тезаурус → SQLite з FTS5 і `meta.json` |
+| `zbir.py` | збирач: перелік précis за юрисдикціями, картки, тезаурус, повні тексти (`--movy-tekstiv eng,ukr`) → SQLite з FTS5 і `meta.json` |
 | `codices.py` | пошук в індексі (копія — у sdi-tools, скіл «praktyka-codices») |
 | `.github/workflows/zbirka.yml` | процес «Збірка індексу CODICES» (запуск вручну; щотижневе оновлення — згодом) |
 
 Індекс — у релізі [`indeks`](https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/tag/indeks):
-`codices.sqlite.xz` і `meta.json` (дата збору, кількість précis, повнота, SHA-256).
+`codices.sqlite.xz` (précis), `codices_teksty.sqlite.xz` (повні тексти; скрипт завантажує його лише тоді, коли потрібні тексти)
+і `meta.json` (дата збору, кількість précis і текстів, повнота, SHA-256).
 
 ## Збір
 
@@ -42,6 +44,9 @@
 - Перше заповнення — ≈13 тис. карток, ≈4 години. Якщо одного запуску не вистачило, процес сам запускає
   наступний; реліз публікується лише з повним індексом.
 - Картки зберігаються в кеші Actions (`codices-kesh-<номер запуску>`); після збереження нового кешу попередні видаляються, тож кеш завжди один (≈120 МБ).
+- Повні тексти — `GET /staticFiles/<шлях із картки>`; у кеші — сирий HTML. Кодування: `<meta charset>` ненадійний
+  (українські файли позначено windows-1252, а насправді windows-1251), тому BOM → UTF-8 → windows-1251 для
+  кирилиці, інакше windows-1252; далі — HTML-сутності. Файл, якого немає на сайті, повторно запитується через 30 днів.
 - Структура відповідей API перевіряється. Якщо вона змінилася, збір зупиняється з повідомленням (код 2).
 - `--onovyty-starshi N` поступово перезавантажує картки, старші за N днів (не більше `--onovyty-maks` за запуск),
   щоб підхопити виправлення на сайті.
@@ -62,6 +67,7 @@ python3 -I zbir.py --kesh kesh --vykhid vykhid --limit-khv 320    # повний
 | `krainy` | юрисдикції: назви, континент, кількість précis на сайті |
 | `poshuk` | FTS5 над `pereklad` (`unicode61 remove_diacritics 2`) |
 | `meta` | дата збору, повнота, джерело, умови |
+| `codices_teksty.sqlite`: `tekst`, `tekst_poshuk` | повні тексти рішень (precis_id, код, мова, шлях, очищений текст) і FTS5 над ними |
 
 ## Пошук
 
@@ -72,5 +78,7 @@ python3 -I codices.py poshuk --tezaurus 4.7.4.1.6 --kontynent Europe --vid 2015-
 python3 -I codices.py kartka LAT-2016-1-002
 python3 -I codices.py tezaurus discipline
 python3 -I codices.py novi --z 2026-12-01
+python3 -I codices.py poshuk --de povnyi --tekst 'NEAR(judge disciplinary, 5)' --mova-tekstu eng
+python3 -I codices.py tekst LAT-2016-1-002 --shukaty "independence of the court"
 python3 -I codices.py zhyvo UKR-2020-3-018      # картка напряму з API
 ```

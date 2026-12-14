@@ -1,4 +1,5 @@
-# Збирає індекс CODICES (précis конституційних і міжнародних судів) і публікує його в релізі «indeks».
+# Збирає індекс CODICES (précis конституційних і міжнародних судів і повні тексти рішень англійською й українською)
+# і публікує його в релізі «indeks».
 # Автор: В'ячеслав Плескач
 # Картки зберігаються в кеші Actions між запусками; якщо за один запуск зібрано не все (ліміт часу),
 # процес сам запускає наступний. Реліз публікується лише тоді, коли індекс повний.
@@ -69,7 +70,9 @@ jobs:
             gh release create indeks --title "Індекс CODICES" \
               --notes "Індекс précis CODICES (SQLite + FTS5) для скрипта codices.py. Джерело: CODICES, Венеційська комісія, Рада Європи — https://codices.coe.int. Некомерційна неофіційна копія для освітніх і дослідницьких цілей; комерційне використання заборонено. Умови — README."
           fi
-          gh release upload indeks vykhid/codices.sqlite.xz vykhid/meta.json --clobber
+          fajly="vykhid/codices.sqlite.xz vykhid/meta.json"
+          [ -f vykhid/codices_teksty.sqlite.xz ] && fajly="vykhid/codices_teksty.sqlite.xz $fajly"
+          gh release upload indeks $fajly --clobber
           python3 -c "import json;m=json.load(open('vykhid/meta.json'));print('Опубліковано:',m['precis'],'précis, зібрано',m['zibrano'])"
       - name: Продовжити наступним запуском (зібрано не все)
         if: steps.zbir.outputs.kod == '3'
