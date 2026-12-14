@@ -40,5 +40,17 @@
    "mistyt": ["ukr\tUkraine\tEurope"], "ne_mistyt": ["rus\tRussia", "blr\tBelarus"]},
   {"id": "P14", "nazva": "Виключені юрисдикції: --krajina лише з rus,blr — зупинка",
    "args": ["poshuk", "--krajina", "rus,blr"],
-   "mistyt": ["виключено"], "kod_vykhodu": 1}
+   "mistyt": ["виключено"], "kod_vykhodu": 1},
+  {"id": "P15", "nazva": "Посилання на ЄСПЛ: Pellegrin v. France (заява 28541/95)",
+   "args": ["espl", "28541/95"],
+   "mistyt": ["ALB-2002-1-006", "CZE-2001-3-017", "SUI-2000-1-003", "Pellegrin v. France", "hudoc.py meta --zaiava 28541/95"], "lichylnyk": "Précis, що посилаються: (\\d+)", "min_znaideno": 4},
+  {"id": "P16", "nazva": "Український тезаурус: пошук рубрики українською",
+   "args": ["tezaurus", "дисциплінарн"],
+   "mistyt": ["4.7.4.1.6.2", "Дисциплінарна відповідальність (Discipline)", "неофіційний переклад"]},
+  {"id": "P17", "nazva": "Французький повний текст (précis без англійського й українського), діакритика",
+   "args": ["tekst", "FRA-2026-1-003", "--mova", "fra", "--shukaty", "décision"],
+   "mistyt": ["— фрагмент 1", "повний текст (fra)", "écision"], "ne_mistyt": ["�", "Ã©", "â€"]},
+  {"id": "P18", "nazva": "Нові précis з фільтром рубрики (облік появи — з 14.12.2026)",
+   "args": ["novi", "--z", "2026-12-14", "--do", "2026-12-15", "--tezaurus", "4.7.4.1.6.2"],
+   "mistyt": ["ROM-2012-1-001", "Дисциплінарна відповідальність"], "lichylnyk": "Нових précis з .*: (\\d+)", "min_znaideno": 30}
 ]

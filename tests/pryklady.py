@@ -2,7 +2,7 @@
 """Регресійні приклади індексу CODICES і скрипта codices.py.
 
 Автор: В'ячеслав Плескач
-Версія 1.0.0 (14.12.2026)
+Версія 1.1.0 (14.12.2026): лічильник результатів задається в прикладі (поле lichylnyk, типово «Знайдено: N»)
 
 Проганяє запити з tests/pryklady.json через codices.py на заданому індексі й перевіряє:
 наявність очікуваних кодів précis і фраз, відсутність заборонених (зіпсоване кодування, Traceback),
@@ -63,7 +63,7 @@ def main():
                 if s in vyvid:
                     problemy.append(f"є заборонене «{s}»")
             if "min_znaideno" in p:
-                m = re.search(r"Знайдено: (\d+)", vyvid)
+                m = re.search(p.get("lichylnyk", r"Знайдено: (\d+)"), vyvid)
                 n = int(m.group(1)) if m else 0
                 if n < p["min_znaideno"]:
                     problemy.append(f"знайдено {n}, очікувано щонайменше {p['min_znaideno']}")

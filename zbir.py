@@ -2,6 +2,10 @@
 """Збирач індексу CODICES (précis конституційних і міжнародних судів, Венеційська комісія Ради Європи).
 
 Автор: В'ячеслав Плескач
+Версія 1.3.0 (14.12.2026): схема індексу 2 — посилання précis на справи ЄСПЛ (espl_posylannia), українські назви
+рубрик тезауруса (dovidnyky/tezaurus_ukr.csv → tezaurus.nazva_ukr), французькі повні тексти там, де немає
+англійського чи українського (--movy-zapasni), час появи précis (dodano) і novi.json для сповіщень.
+Версія 1.2.0 (14.12.2026): юрисдикції Російської Федерації та Білорусі не збираються (правило проєкту СДІ)
 Версія 1.1.0 (14.12.2026): повні тексти рішень (англійською й українською) в окремій БД codices_teksty.sqlite
 
 Що робить:
@@ -9,9 +13,12 @@
   2. Картки — GET /api/precis/{id}; у кеш (gzip) іде лише потрібне: без опису суду і службового
      блоку precisStatus (там дані користувачів сайту).
   3. Довідник тезауруса — GET /api/thesaurus.
-  4. Повні тексти рішень мовами --movy-tekstiv (типово eng,ukr) — GET /api/staticFiles/<шлях із картки>;
+  4. Повні тексти рішень мовами --movy-tekstiv (типово eng,ukr), а мовами --movy-zapasni (типово fra) — лише
+     тоді, коли тексту основними мовами немає; GET /api/staticFiles/<шлях із картки>;
      сирий HTML у кеш (gzip), у БД — очищений текст.
-  5. Індекс SQLite з FTS5 (codices.sqlite), БД повних текстів (codices_teksty.sqlite) і meta.json — з кешу.
+  5. Індекс SQLite з FTS5 (codices.sqlite), БД повних текстів (codices_teksty.sqlite), meta.json і novi.json
+     (précis, що з'явилися за останні 60 днів, з рубриками) — з кешу. Під час побудови розбираються посилання
+     précis на справи ЄСПЛ і додаються українські назви рубрик тезауруса.
 
 Правила запитів: не більше 1 запиту на секунду (пауза рахується від початку попереднього запиту),
 User-Agent без даних власника, повтор на помилках, кеш — повторно картки не завантажуються
@@ -27,6 +34,7 @@ User-Agent без даних власника, повтор на помилка�
             2 — помилка або змінилася структура API.
 """
 import argparse
+import csv
 import datetime as dt
 import gzip
 import hashlib
@@ -43,12 +51,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.2.0"
+VERSIIA = "1.3.0"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
 UA = "SDI-research/1.0"
 INTERVAL = 1.0           # не частіше 1 запиту на секунду (від початку попереднього)
-SKHEMA_VERSIIA = 1
+SKHEMA_VERSIIA = 2
 # Юрисдикції, які проєкт СДІ повністю ігнорує (правило користувача від 14.12.2026): не збираються,
 # не потрапляють в індекс і повні тексти, навіть якщо їх явно вказано в --kraini.
 VYKLIUCHENI = frozenset({"rus", "blr"})  # Російська Федерація, Білорусь
@@ -64,6 +72,10 @@ KLIUCHI_KARTKY = {"id", "referenceCode", "country", "decisionDate", "precisTrans
 KLIUCHI_PEREKLADU = {"title", "headNote", "summary", "courtName", "decisionNumber"}
 KLIUCHI_TEZAURUSA = {"indexNumber", "children", "thesaurusTranslations", "level"}
 KLIUCHI_KRAINY = {"countryCode", "countryTranslation", "continent"}
+
+TUT = os.path.dirname(os.path.abspath(__file__))
+F_TEZ_UKR = os.path.join(TUT, "dovidnyky", "tezaurus_ukr.csv")
+NOVI_DNIV = 60
 
 stat = {"zapyty": 0, "bajty": 0, "povtory": 0}
 _ostannii = [0.0]
@@ -175,6 +187,214 @@ def chytaty_kartku(kesh, pid):
         return json.load(fi)
 
 
+# ---------- посилання на ЄСПЛ (6.1) ----------
+# Джерела: поле «Cross-references» précis (перш за все), headnote і summary — лише речення з явною згадкою ЄСПЛ.
+# Номер заяви береться лише в контексті ЄСПЛ: у блоці «European Court of Human Rights:», після «Application no.» /
+# «Requête n°» або поруч із назвою справи «X v. Y»; номери офіційних вісників, регламентів і рішень інших судів — ні.
+ESPL_MARKER = re.compile(
+    r"(?i)European\s+Court\s+of\s+Human\s+Rights|\bECtHR\b|\bECHR\b|\bEur\.?\s*Ct\.?\s*H\.?\s*R\b|"
+    r"European\s+Commission\s+of\s+Human\s+Rights|Strasbourg\s+Court|"
+    r"Cour\s+europ[ée]enne\s+des\s+droits\s+de\s+l.homme|\bCEDH\b|\bCour\s+EDH\b|"
+    r"Commission\s+europ[ée]enne\s+des\s+droits\s+de\s+l.homme")
+# «Article 6 ECHR», «Protocol No. 1 ECHR» — це Конвенція, а не Суд
+ESPL_KONVENTSIIA = re.compile(
+    r"(?i)(?:\b(?:Art(?:icle)?s?|§)\.?\s*[\d§.,()\s]*(?:(?:and|or|et|in\s+conjunction\s+with)\s*[\d§.,()\s]+)*"
+    r"(?:of\s+(?:the\s+)?|de\s+la\s+)?|\bProtocols?\s+No\.?\s*\d+\s*(?:to\s+(?:the\s+)?)?)(?:ECHR|CEDH)\b")
+ESPL_ZAGOLOVOK = re.compile(
+    r"(?i)^(?:(?:decisions?|judg(?:e)?ments?|case-law|jurisprudence|see)\s+(?:of\s+|de\s+)?(?:the\s+|la\s+)?)?"
+    r"(?:European\s+Court\s+of\s+Human\s+Rights|ECtHR|ECHR|European\s+Commission\s+of\s+Human\s+Rights|"
+    r"Cour\s+europ[ée]enne\s+des\s+droits\s+de\s+l.homme|CEDH|Commission\s+europ[ée]enne\s+des\s+droits\s+de\s+l.homme)"
+    r"(?:\s*\([^)]{0,40}\))?\s*:?\s*$")
+ESPL_NOMER_KONTEKST = re.compile(
+    r"(?i)(?:\bnos?\b\.?|\bn[°º]s?\.?|\bapplications?\b(?:\s+nos?\b\.?)?|\bapp\.\s*nos?\b\.?|\brequ[êe]tes?\b(?:\s+n[°º]s?\.?)?|"
+    r"\breq\.\s*n?[°º]?)\s*:?\s*((?:\d{1,6}\s*/\s*(?:(?:19|20)\d{2}|\d{2})(?![\d/])"
+    r"(?:\s*(?:,|\band\b|\bet\b|&|;)(?:\s*(?:,|\band\b))?\s*(?=\d{1,6}\s*/\s*\d{2}))?)+)")
+ESPL_NOMER_HOLYI = re.compile(r"(?<![\d/.\-])(\d{3,6})\s*/\s*(\d{2})(?![\d/])")
+ESPL_NOMER = re.compile(r"(\d{1,6})\s*/\s*(?:19|20)?(\d{2})(?![\d/])")
+ESPL_DATA = re.compile(r"\b(\d{1,2})\s*[./]\s*(\d{1,2})\s*[./]\s*((?:19|20)\d{2})\b")
+ESPL_KOD = re.compile(r"\b(ECH-\d{4}-[0-9A-Z]{1,2}-\d{3})\b")
+_SL = r"[A-ZÀ-ÖØ-ÞŁŚŻŹĆŃČŠŽ][\w'’.&\-À-ÿ]*|\(\w[\w\s.]*\)|\"[^\"]{1,40}\"|“[^”]{1,40}”"
+_ZV = r"and|of|the|de|des|du|la|le|les|et|al\.|others|other|for|on|behalf|von|van|der|den|da|di|y|i|&"
+ESPL_SPRAVA = re.compile(
+    rf"((?:{_SL})(?:,?\s+(?:{_SL}|{_ZV})){{0,12}}?\s+(?:v\.?|c\.|vs\.?)\s+"
+    r"(?:the\s+|l[ae']\s*)?[A-ZÀ-ÖČŠŽ][\w'’.\-À-ÿ]*(?:\s+(?:and\s+)?[A-Z][\w'’.\-À-ÿ]*){0,6})")
+ESPL_NE_TE = re.compile(r"(?i)gazette|novine|journal\s+officiel|regulation|directive|\(EEC\)|\(EC\)|\(EU\)|official|"
+                        r"\blaw\s+no|\bact\s+no|decree|bulletin|constitutional\s+court|supreme\s+court|\bU-[IVX]+-")
+ESPL_RECHENNIA = re.compile(r"(?<!\sv\.)(?<!\sc\.)(?<!\bno\.)(?<!nos\.)(?<!\b[A-Z]\.)(?<!Art\.)(?<!para\.)(?<!pp\.)"
+                            r"(?<!\bp\.)(?<!\bal\.)(?<!\bdec\.)(?<!\bdéc\.)(?<=[.])\s+(?=[A-Z(«\"])")
+
+
+def espl_chystyi(t):
+    t = re.sub(r"(?i)<br\s*/?>|</p>|</li>|</div>|</tr>", "\n", t or "")
+    t = re.sub(r"<[^>]+>", "", t)
+    return html.unescape(t).replace("\xa0", " ").replace("­", " ").replace("\t", " ")
+
+
+def espl_marker(t):
+    return ESPL_MARKER.search(ESPL_KONVENTSIIA.sub(" ", t))
+
+
+def espl_data(t):
+    m = ESPL_DATA.search(t)
+    if not m:
+        return None
+    d, mi, r = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return f"{r:04d}-{mi:02d}-{d:02d}" if 1 <= d <= 31 and 1 <= mi <= 12 else None
+
+
+def espl_nomery_poz(t, v_bloku):
+    """[(nomer, pozytsiia)] — як espl_nomery, з місцем у тексті."""
+    z = []
+    for m in ESPL_NOMER_KONTEKST.finditer(t):
+        if not v_bloku:
+            pered = t[max(0, m.start() - 160):m.start()]
+            zaiava = re.match(r"(?i)applic|app\.|requ|req\.", m.group(0))
+            if not (zaiava or re.search(r"\s(?:v\.?|c\.|vs\.?)\s", pered)) or ESPL_NE_TE.search(t[max(0, m.start() - 60):m.start()]):
+                continue
+        z += [(f"{int(x.group(1))}/{x.group(2)}", m.start(1) + x.start()) for x in ESPL_NOMER.finditer(m.group(1))]
+    if v_bloku and not z:
+        z = [(f"{int(x.group(1))}/{x.group(2)}", x.start()) for x in ESPL_NOMER_HOLYI.finditer(t)]
+    bachyv, rez = set(), []
+    for n, p in z:
+        if n not in bachyv:
+            bachyv.add(n)
+            rez.append((n, p))
+    return rez
+
+
+def espl_vytiah(p, v_bloku):
+    """Фрагмент → [(nomer, nazva, data, kod_ech)]; кілька справ в одному фрагменті розводяться:
+    до номера — найближча назва «X v. Y» перед ним."""
+    chyst = ESPL_MARKER.sub(lambda m: " " * len(m.group(0)), ESPL_KONVENTSIIA.sub(lambda m: " " * len(m.group(0)), p))
+    spravy = [(m.start(), m.end(), m.group(1)) for m in ESPL_SPRAVA.finditer(chyst)]
+    nomery = espl_nomery_poz(p, v_bloku)
+    kod = ESPL_KOD.search(p)
+    if v_bloku and len(spravy) <= 1:
+        nazva = espl_nazva(chyst.lstrip(" ,:-"))
+        data = espl_data(p)
+        return [(n, nazva, data, kod.group(1) if kod else None) for n, _ in nomery] or \
+            ([(None, nazva, data, kod.group(1) if kod else None)] if (nazva or kod) else [])
+    rez = []
+    for n, poz in nomery:
+        pered = [s for s in spravy if s[1] <= poz and poz - s[1] < 250]
+        s = pered[-1] if pered else (spravy[0] if len(spravy) == 1 else None)
+        nastupna = min([x[0] for x in spravy if x[0] > poz] + [len(p)])
+        vikno = p[(s[0] if s else max(0, poz - 120)):nastupna]
+        k = ESPL_KOD.search(vikno)
+        rez.append((n, espl_nazva(s[2]) if s else None, espl_data(vikno), k.group(1) if k else None))
+    if not nomery:
+        for i, s in enumerate(spravy):
+            vikno = p[s[0]:(spravy[i + 1][0] if i + 1 < len(spravy) else len(p))]
+            k = ESPL_KOD.search(vikno)
+            if v_bloku or k or len(spravy) == 1:
+                rez.append((None, espl_nazva(s[2]), espl_data(vikno), k.group(1) if k else None))
+        if not rez and kod:
+            rez.append((None, None, espl_data(p), kod.group(1)))
+    return rez
+
+
+def espl_nomery(t, v_bloku):
+    """Номери заяв у фрагменті: у блоці ЄСПЛ — будь-які «no. N/РР» (або голі N/РР, якщо інших немає);
+    поза блоком — лише після «Application no.» / «Requête» або поруч із назвою справи «X v. Y»."""
+    z = []
+    for m in ESPL_NOMER_KONTEKST.finditer(t):
+        if not v_bloku:
+            pered = t[max(0, m.start() - 160):m.start()]
+            zaiava = re.match(r"(?i)applic|app\.|requ|req\.", m.group(0))
+            if not (zaiava or re.search(r"\s(?:v\.?|c\.|vs\.?)\s", pered)) or ESPL_NE_TE.search(t[max(0, m.start() - 60):m.start()]):
+                continue
+        z += [f"{int(a)}/{b}" for a, b in ESPL_NOMER.findall(m.group(1))]
+    if v_bloku and not z:
+        z = [f"{int(a)}/{b}" for a, b in ESPL_NOMER_HOLYI.findall(t)]
+    return list(dict.fromkeys(z))
+
+
+def espl_nazva(t):
+    t = re.sub(r"[\x00-\x1f]", " ", t)
+    t = re.sub(r"^[\s\-–—•·*\d.)\"“”«»']+", "", t).strip()
+    t = ESPL_KOD.sub("", t)
+    t = re.sub(r"\[\s*[A-Za-zА-Яа-я]{1,3}\s*\]?", " ", t)
+    t = re.sub(r"(?i)^(?:see\s+(?:also\s+)?)?(?:the\s+)?(?:(?:Grand\s+Chamber\s+)?(?:judg(?:e)?ment|decision|arr[êe]t|d[ée]cision)s?"
+               r"(?:\s+of\s+(?:the\s+)?[A-Z][\w\s]*?Human\s+Rights)?\s*(?:of|du)?\s*"
+               r"(?:\d{1,2}\s*[./]\s*\d{1,2}\s*[./]\s*\d{2,4}|\d{1,2}\s+\w+\s+\d{4})?\s*,?\s*)?"
+               r"(?:in\s+(?:the\s+)?|dans\s+l.affaire\s+)?(?:case\s+of\s+|affaire\s+)?", "", t).strip()
+    t = re.sub(r"(?i)^.{0,80}?\b(?:case\s+of|affaire)\s+(?=[A-ZÀ-Ö])", "", t)
+    m = re.search(r"(?i),?\s*(?:\(\s*d[ée]c\.?\s*\)|\[\s*GC\s*\]|\bnos?\b\.?\s*\d|\bn[°º]|\bapplications?\b|\brequ[êe]te|"
+                  r"\b\d{1,2}\s*[./]\s*\d{1,2}\s*[./]\s*\d{4}|\bjudg(?:e)?ment\b|\barr[êe]t\b|\bdecision\b|\bSeries\b|"
+                  r"\bSpecial\s+Bulletin\b|\bBulletin\b|\bReports\b|\(\s*\d{4}\s*\)|\b\d{1,2}\s+[A-Z][a-z]+\s+\d{4}|"
+                  r"\(\s*application|\bECHR\s+\d{4})", t)
+    if m:
+        t = t[:m.start()]
+    t = re.sub(r"\s+", " ", t).strip(" ,;:.()[]-–")
+    return t[:200] if len(t) >= 3 and len(re.findall(r"[A-Za-zÀ-ÿ]", t)) >= 2 else None
+
+
+def espl_z_bloku(t):
+    """Поле «Cross-references»: → [(nomer, nazva, data, kod_ech, sposib, riadok)]."""
+    rez, v_bloku, poperedni = [], False, []
+    for riadok in espl_chystyi(t).split("\n"):
+        r = riadok.strip()
+        if not r:
+            continue
+        if ESPL_ZAGOLOVOK.match(r):
+            v_bloku, poperedni = True, []
+            continue
+        if (r.endswith(":") or (len(r) < 100 and not re.match(r"[-–—•·*]", r) and not re.search(r"\d", r)
+                                and re.match(r"(?i)(?:the\s+)?(?:[\w.]+\s+){0,4}(?:court|tribunal|council|commission|committee|"
+                                             r"conseil|cour|other|previous|decisions?|case-law|legal\s+norms)", r))) \
+                and len(r) < 140 and not ESPL_SPRAVA.search(r) and not ESPL_NOMER.search(r):
+            v_bloku, poperedni = False, []
+            continue
+        if not v_bloku and not espl_marker(r):
+            continue
+        # продовження попереднього пункту: «Bulletin 1999/3 [ECH-1999-3-009].»
+        kod = ESPL_KOD.search(r)
+        if v_bloku and poperedni and kod and re.match(r"(?i)(?:special\s+)?bulletin\b", r):
+            for i in poperedni:
+                if not rez[i][3]:
+                    rez[i] = rez[i][:3] + (kod.group(1),) + rez[i][4:]
+            continue
+        poperedni = []
+        for p in [c for c in re.split(r";\s*(?=-?\s*[A-ZÀ-Ö])", r) if c.strip()] or [r]:
+            if not v_bloku and not espl_marker(p):
+                continue
+            vytiah = espl_vytiah(p, v_bloku)
+            if v_bloku and poperedni and len(vytiah) == 1 and vytiah[0][0] is None and vytiah[0][1] is None and vytiah[0][3]:
+                for i in poperedni:
+                    if not rez[i][3]:
+                        rez[i] = rez[i][:3] + (vytiah[0][3],) + rez[i][4:]
+                continue
+            novi = []
+            for n, nazva, data, kod in vytiah:
+                novi.append(len(rez))
+                rez.append((n, nazva, data, kod, "blok" if v_bloku else "tekst", re.sub(r"\s+", " ", p).strip()[:500]))
+            poperedni = novi or poperedni
+    return rez
+
+
+def espl_z_tekstu(t):
+    """Headnote, summary: речення з явною згадкою ЄСПЛ і номером заяви чи кодом ECH-…"""
+    rez = []
+    for rech in ESPL_RECHENNIA.split(re.sub(r"\s+", " ", espl_chystyi(t))):
+        if not espl_marker(rech):
+            continue
+        if not (espl_nomery_poz(rech, False) or ESPL_KOD.search(rech)):
+            continue
+        for n, nazva, data, kod in espl_vytiah(rech, False):
+            if n or kod:
+                rez.append((n, nazva, data, kod, "tekst", rech.strip()[:500]))
+    return rez
+
+
+def espl_posylannia(pereklady):
+    """Сирі посилання précis на ЄСПЛ: англійська версія précis (інакше — перша наявна)."""
+    t = pereklady.get("eng") or next(iter(pereklady.values()), {})
+    vsi = espl_z_bloku(t.get("crossReference") or "")
+    for pole in ("headNote", "summary"):
+        vsi += espl_z_tekstu(t.get(pole) or "")
+    return vsi
+
+
 # ---------- індекс ----------
 SKHEMA = """
 CREATE TABLE meta(kliuch TEXT PRIMARY KEY, znachennia TEXT);
@@ -186,35 +406,51 @@ CREATE TABLE pereklad(
   precis_id TEXT, mova TEXT, nazva TEXT, headnote TEXT, summary TEXT, dodatkovo TEXT, posylannia TEXT,
   pokazhchyk TEXT, tezaurus TEXT, PRIMARY KEY(precis_id, mova));
 CREATE TABLE tezaurus(kod TEXT PRIMARY KEY, batko TEXT, riven INTEGER, nazva_eng TEXT, nazva_fra TEXT,
-  shliakh_eng TEXT, shliakh_fra TEXT, prymitka_eng TEXT);
+  shliakh_eng TEXT, shliakh_fra TEXT, prymitka_eng TEXT, nazva_ukr TEXT, shliakh_ukr TEXT);
 CREATE TABLE tezaurus_precis(precis_id TEXT, kod TEXT, PRIMARY KEY(precis_id, kod));
 CREATE TABLE pokazhchyk(precis_id TEXT, mova TEXT, poriadok INTEGER, lantsiuh TEXT);
 CREATE INDEX i_precis_kod ON precis(kod);
 CREATE INDEX i_precis_krajina ON precis(krajina, data);
 CREATE INDEX i_precis_dodano ON precis(dodano);
 CREATE INDEX i_tez_kod ON tezaurus_precis(kod);
+CREATE TABLE espl_posylannia(precis_id TEXT, nomer TEXT, nazva TEXT, data TEXT, kod_ech TEXT, sposib TEXT,
+  riadok TEXT);
+CREATE INDEX i_espl_nomer ON espl_posylannia(nomer);
+CREATE INDEX i_espl_kod ON espl_posylannia(kod_ech);
+CREATE INDEX i_espl_precis ON espl_posylannia(precis_id);
 CREATE VIRTUAL TABLE poshuk USING fts5(nazva, headnote, summary, pokazhchyk, tezaurus,
   content='pereklad', content_rowid='rowid', tokenize='unicode61 remove_diacritics 2');
 """
 
 
-def tezaurus_vuzly(derevo):
-    vuzly = []
+def tezaurus_ukr():
+    """Неофіційні українські назви рубрик (dovidnyky/tezaurus_ukr.csv; переклад власника ресурсу)."""
+    if not os.path.exists(F_TEZ_UKR):
+        return {}
+    with open(F_TEZ_UKR, encoding="utf-8", newline="") as f:
+        return {r["kod"].strip(): r["nazva_ukr"].strip() for r in csv.DictReader(f, delimiter=";") if r.get("nazva_ukr")}
 
-    def obkhid(n, batko, sh_eng, sh_fra):
+
+def tezaurus_vuzly(derevo, ukr=None):
+    vuzly = []
+    ukr = ukr or {}
+
+    def obkhid(n, batko, sh_eng, sh_fra, sh_ukr):
         perevir(n, KLIUCHI_TEZAURUSA, "thesaurus")
         tr = n.get("thesaurusTranslations") or {}
         e = (tr.get("eng") or {}).get("text") or ""
         f = (tr.get("fra") or {}).get("text") or ""
+        u = ukr.get(n["indexNumber"], "")
         se = f"{sh_eng} - {e}" if sh_eng else e
         sf = f"{sh_fra} - {f}" if sh_fra else f
+        su = f"{sh_ukr} - {u or e}" if sh_ukr else (u or e)
         vuzly.append((n["indexNumber"], batko, n.get("level"), e, f, se, sf,
-                      (tr.get("eng") or {}).get("note") or ""))
+                      (tr.get("eng") or {}).get("note") or "", u, su))
         for c in n.get("children") or []:
-            obkhid(c, n["indexNumber"], se, sf)
+            obkhid(c, n["indexNumber"], se, sf, su)
 
     for n in derevo:
-        obkhid(n, None, "", "")
+        obkhid(n, None, "", "", "")
     return vuzly
 
 
@@ -255,6 +491,39 @@ def zapysaty(con, d, dodano):
             r[3], r[4])).lastrowid
         con.execute("INSERT INTO poshuk(rowid, nazva, headnote, summary, pokazhchyk, tezaurus) VALUES(?,?,?,?,?,?)",
                     (rid,) + r)
+    return [(pid,) + z for z in espl_posylannia(tr)]
+
+
+def zapysaty_espl(con, syri):
+    """Посилання на ЄСПЛ: доповнити записи лише з кодом [ECH-…] номером заяви й назвою з précis ЄСПЛ
+    (якщо його номер — номер заяви), прибрати повтори в межах précis (перевага — блоку «Cross-references»)."""
+    ech = {r[0]: (r[1] or "", r[2] or "") for r in con.execute(
+        "SELECT p.kod, p.nomer, t.nazva FROM precis p LEFT JOIN pereklad t ON t.precis_id = p.id AND t.mova = 'eng' "
+        "WHERE p.krajina = 'ech'")}
+    rez, bachyv = [], {}
+    for pid, nomer, nazva, data, kod, sposib, riadok in syri:
+        nomery = [nomer]
+        if kod and kod in ech:
+            n_ech, nazva_ech = ech[kod]
+            if not nazva and nazva_ech:
+                nazva = re.sub(r"\s*\[[^\]]*\]\s*$", "", espl_chystyi(nazva_ech)).strip() or None
+            if not nomer and re.fullmatch(r"\s*\d{1,6}/\d{2}(?:\s*(?:,|and|et)\s*\d{1,6}/\d{2})*\s*", n_ech):
+                nomery = [f"{int(a)}/{b}" for a, b in ESPL_NOMER.findall(n_ech)]
+        b = bachyv.setdefault(pid, set())
+        for n in nomery:
+            kliuchi = {x for x in (n and "n:" + n, kod and not n and "k:" + kod,
+                                   nazva and not n and "z:" + nazva.lower()) if x}
+            if kliuchi & b or not kliuchi:
+                continue
+            b |= kliuchi
+            if n and kod:
+                b.add("k:" + kod)
+            if n and nazva:
+                b.add("z:" + nazva.lower())
+            rez.append((pid, n, nazva, data, kod, sposib, riadok))
+    con.executemany("INSERT INTO espl_posylannia VALUES(?,?,?,?,?,?,?)", rez)
+    return {"riadkiv": len(rez), "precis": len({r[0] for r in rez}), "z_nomerom": sum(1 for r in rez if r[1]),
+            "nomeriv": len({r[1] for r in rez if r[1]})}
 
 
 def pobuduvaty(kesh, vykhid, ids_za_krainamy, krainy_dovidnyk, lichylnyky, tezaurus_derevo, dodano, povnyi, pochatok):
@@ -264,8 +533,13 @@ def pobuduvaty(kesh, vykhid, ids_za_krainamy, krainy_dovidnyk, lichylnyky, tezau
         os.remove(db)
     con = sqlite3.connect(db)
     con.executescript(SKHEMA)
-    con.executemany("INSERT OR IGNORE INTO tezaurus VALUES(?,?,?,?,?,?,?,?)", tezaurus_vuzly(tezaurus_derevo))
-    vsogo, brak = 0, 0
+    ukr = tezaurus_ukr()
+    vuzly = tezaurus_vuzly(tezaurus_derevo, ukr)
+    con.executemany("INSERT OR IGNORE INTO tezaurus VALUES(?,?,?,?,?,?,?,?,?,?)", vuzly)
+    bez_ukr = [v[0] for v in vuzly if not v[8]]
+    if bez_ukr:
+        log(f"УВАГА: рубрик без української назви (dovidnyky/tezaurus_ukr.csv): {len(bez_ukr)} — {', '.join(bez_ukr[:20])}")
+    vsogo, brak, espl = 0, 0, []
     for kr, ids in ids_za_krainamy.items():
         k = krainy_dovidnyk.get(kr, {})
         con.execute("INSERT INTO krainy VALUES(?,?,?,?,?)",
@@ -275,19 +549,26 @@ def pobuduvaty(kesh, vykhid, ids_za_krainamy, krainy_dovidnyk, lichylnyky, tezau
             if d is None:
                 brak += 1
                 continue
-            zapysaty(con, d, dodano.get(pid))
+            espl += zapysaty(con, d, dodano.get(pid))
             vsogo += 1
+    espl_stat = zapysaty_espl(con, espl)
+    log(f"Посилання на ЄСПЛ: {espl_stat}")
     zibrano = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     meta = {"zibrano": zibrano, "precis": vsogo, "brakuie": brak, "yurysdyktsii": len(ids_za_krainamy),
             "povnyi": povnyi and brak == 0, "skhema": SKHEMA_VERSIIA, "zbir_versiia": VERSIIA,
             "pochatok_dodano": pochatok, "dzherelo": DZHERELO, "source": DZHERELO_ENG,
             "umovy": ("Некомерційна неофіційна копія для освітніх і дослідницьких цілей; комерційне використання "
-                      "заборонено; не пов'язана з Радою Європи і не схвалена нею; актуальні дані — codices.coe.int.")}
+                      "заборонено; не пов'язана з Радою Європи і не схвалена нею; актуальні дані — codices.coe.int."),
+            "tezaurus_ukr": {"rubryk": len(vuzly), "bez_ukr": len(bez_ukr),
+                             "prymitka": ("Українські назви рубрик — неофіційний переклад власника ресурсу; "
+                                          "оригінальні назви не змінено.")},
+            "espl": espl_stat}
     for k, v in meta.items():
         con.execute("INSERT INTO meta VALUES(?,?)", (k, json.dumps(v, ensure_ascii=False)))
     con.commit()
     con.execute("INSERT INTO poshuk(poshuk) VALUES('optimize')")
     con.commit()
+    meta["novi"] = zapysaty_novi(con, vykhid, zibrano, pochatok)
     con.execute("VACUUM")
     con.close()
     xz = db + ".xz"
@@ -299,6 +580,23 @@ def pobuduvaty(kesh, vykhid, ids_za_krainamy, krainy_dovidnyk, lichylnyky, tezau
     with open(os.path.join(vykhid, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
     return meta
+
+
+def zapysaty_novi(con, vykhid, zibrano, pochatok):
+    """novi.json — précis, що з'явилися в індексі за останні NOVI_DNIV днів, з рубриками (для сповіщень);
+    précis першого збору (dodano = день початку обліку) — не нові."""
+    mezha = max((dt.date.today() - dt.timedelta(days=NOVI_DNIV)).isoformat(), (pochatok or "") + "T")
+    novi = []
+    for r in con.execute("SELECT p.id, p.kod, p.krajina, p.data, p.sud, p.nomer, p.dodano, p.url, t.nazva FROM precis p "
+                         "LEFT JOIN pereklad t ON t.precis_id = p.id AND t.mova = 'eng' WHERE p.dodano >= ? "
+                         "ORDER BY p.dodano DESC, p.data DESC", (mezha,)):
+        tez = [x[0] for x in con.execute("SELECT kod FROM tezaurus_precis WHERE precis_id = ? ORDER BY kod", (r[0],))]
+        novi.append({"kod": r[1], "krajina": r[2], "data": r[3], "sud": r[4], "nomer": r[5], "dodano": r[6],
+                     "nazva": espl_chystyi(r[8] or "").strip(), "tezaurus": tez, "url": r[7]})
+    with open(os.path.join(vykhid, "novi.json"), "w", encoding="utf-8") as f:
+        json.dump({"zibrano": zibrano, "z": mezha, "dniv": NOVI_DNIV, "precis": novi, "dzherelo": DZHERELO},
+                  f, ensure_ascii=False, indent=1)
+    return {"z": mezha, "kilkist": len(novi)}
 
 
 # ---------- повні тексти ----------
@@ -332,17 +630,19 @@ def tekst_z_html(t):
     return re.sub(r"\n{2,}", "\n\n", t).strip()
 
 
-def tekst_zapysy(kesh, ids, movy):
-    """(precis_id, kod, mova, shliakh) для повних текстів потрібних мов."""
+def tekst_zapysy(kesh, ids, movy, zapasni=()):
+    """(precis_id, kod, mova, shliakh) для повних текстів потрібних мов; мовами `zapasni` — лише якщо
+    тексту жодною з основних мов у précis немає."""
     zapysy = []
     for pid in ids:
         d = chytaty_kartku(kesh, pid)
         if not d:
             continue
-        for ft in d.get("fullTexts") or []:
-            for mova, t in (ft.get("fullTextTranslations") or {}).items():
-                if mova in movy and t.get("filePath"):
-                    zapysy.append((pid, d.get("referenceCode"), mova, t["filePath"].replace("\\", "/").lower()))
+        usi = [(mova, t["filePath"].replace("\\", "/").lower()) for ft in d.get("fullTexts") or []
+               for mova, t in (ft.get("fullTextTranslations") or {}).items() if t.get("filePath")]
+        osnovni = [(m, sh) for m, sh in usi if m in movy]
+        vybrani = osnovni or [(m, sh) for m, sh in usi if m in zapasni]
+        zapysy += [(pid, d.get("referenceCode"), m, sh) for m, sh in vybrani]
     return zapysy
 
 
@@ -412,6 +712,8 @@ def main():
     ap.add_argument("--onovyty-maks", type=int, default=1500, help="не більше стількох оновлень за запуск")
     ap.add_argument("--bez-indeksu", action="store_true", help="лише збір у кеш")
     ap.add_argument("--movy-tekstiv", default="eng,ukr", help="мови повних текстів через кому (порожньо — без текстів)")
+    ap.add_argument("--movy-zapasni", default="fra",
+                    help="мови повних текстів, які беруться лише тоді, коли тексту основними мовами немає (порожньо — ні)")
     a = ap.parse_args()
     t0 = time.monotonic()
     termin = t0 + a.limit_khv * 60
@@ -451,7 +753,8 @@ def main():
         f_dod = os.path.join(a.kesh, "dodano.json")
         dodano = json.load(open(f_dod, encoding="utf-8")) if os.path.exists(f_dod) else {}
         pochatok = dodano.pop("_pochatok", None) or dt.date.today().isoformat()
-        sohodni = dt.date.today().isoformat()
+        # з версії 1.2.0 — дата й час (UTC, до хвилини): для сповіщень про нові précis за точний проміжок
+        sohodni = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M")
         for p in vsi:
             dodano.setdefault(p, sohodni)
 
@@ -489,10 +792,11 @@ def main():
             nem = json.load(open(f_nem, encoding="utf-8")) if os.path.exists(f_nem) else {}
             mezha_nem = (dt.date.today() - dt.timedelta(days=30)).isoformat()
             nem = {k: v for k, v in nem.items() if v >= mezha_nem}
-            zapysy = tekst_zapysy(a.kesh, vsi, movy)
+            zapasni = [m.strip() for m in a.movy_zapasni.split(",") if m.strip()]
+            zapysy = tekst_zapysy(a.kesh, vsi, movy, zapasni)
             shliakhy = list(dict.fromkeys(z[3] for z in zapysy))
             brak_t = [sh for sh in shliakhy if sh not in nem and not os.path.exists(shliakh_tekstu(a.kesh, sh))]
-            log(f"Повні тексти ({','.join(movy)}): {len(shliakhy)}; у кеші: {len(shliakhy) - len(brak_t) - len(nem)}; "
+            log(f"Повні тексти ({','.join(movy)}; запасні: {','.join(zapasni) or '—'}): {len(shliakhy)}; у кеші: {len(shliakhy) - len(brak_t) - len(nem)}; "
                 f"завантажити: {len(brak_t)}; немає на сайті: {len(nem)}")
             zt = 0
             for i, sh in enumerate(brak_t, 1):
@@ -519,6 +823,7 @@ def main():
         if movy:
             meta["teksty"] = pobuduvaty_teksty(a.kesh, a.vykhid, zapysy, nemaie)
             meta["teksty"]["movy_zboru"] = movy
+            meta["teksty"]["movy_zapasni"] = zapasni
             with open(os.path.join(a.vykhid, "meta.json"), "w", encoding="utf-8") as f:
                 json.dump(meta, f, ensure_ascii=False, indent=1)
             t = meta["teksty"]

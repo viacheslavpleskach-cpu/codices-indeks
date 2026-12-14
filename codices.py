@@ -2,6 +2,9 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
+Версія 1.3.0 (14.12.2026): посилання на справи ЄСПЛ (команда espl, poshuk --espl, блок у kartka), українські назви
+рубрик тезауруса (пошук і вивід), французькі повні тексти (там, де немає англійського чи українського),
+novi --do / --tezaurus
 Версія 1.2.0 (14.12.2026): юрисдикції Російської Федерації (rus) і Білорусі (blr) повністю виключено
 — їх немає в жодній команді (правило проєкту СДІ); 1.1.0 — повні тексти рішень (tekst, poshuk --de povnyi)
 
@@ -15,17 +18,23 @@
   indeks [--onovyty]                         стан індексу; завантажити або оновити
   poshuk [фільтри] [--vyvid r.tsv|r.xlsx]    вибірка précis
   kartka <код CODICES або id> [--mova fra]   précis повністю
-  tezaurus <слово або код>                   рубрики тезауруса з кількістю précis (з підрубриками)
+  tezaurus <слово або код>                   рубрики тезауруса з кількістю précis (з підрубриками); слово —
+                                             англійською, французькою чи українською
   krainy [слово]                             юрисдикції з кількістю précis
-  novi --z РРРР-ММ-ДД                        précis, що з'явилися в індексі після дати
+  novi --z РРРР-ММ-ДД [--do …] [--tezaurus …] précis, що з'явилися в індексі з дати (включно) до дати (не включно)
+  espl <номер заяви | назва | ECH-…> [--kontynent] [--z-espl] [--vyvid]
+                                             précis, що посилаються на справу ЄСПЛ (за державою і датою)
+  espl --naichastishi [--kontynent] [--limit] найчастіше цитовані справи ЄСПЛ
   zhyvo <код або id>                         картка напряму з API (якщо в індексі ще немає)
-  tekst <код> [--mova eng|ukr] [--shukaty "фраза"] [--kontekst 400] [--vyvid f.txt]
+  tekst <код> [--mova eng|ukr|fra] [--shukaty "фраза"] [--kontekst 400] [--vyvid f.txt]
                                              повний текст рішення або фрагменти з контекстом
                                              (БД повних текстів завантажується окремо, при першій потребі)
 
 Фільтри poshuk: --tekst (FTS5: "фраза", AND, OR, NOT, префікс*), --pole (nazva, headnote, summary,
 pokazhchyk, tezaurus), --de precis|povnyi (де шукати --tekst), --krajina ukr,lat, --kontynent Europe, --vid/--do (дата рішення),
---tezaurus 4.7.4.1.6 (з підрубриками), --pokazhchyk "слово", --sud "слово", --mova eng|fra, --limit.
+--tezaurus 4.7.4.1.6 (з підрубриками), --pokazhchyk "слово", --sud "слово", --mova eng|fra, --espl <номер заяви>,
+--limit. Повні тексти: --mova-tekstu eng|ukr|fra (французькі — лише для précis без англійського й українського тексту).
+Українські назви рубрик — неофіційний переклад власника ресурсу; оригінальні назви не змінено.
 """
 import argparse
 import csv
@@ -42,7 +51,7 @@ import textwrap
 import time
 import urllib.request
 
-VERSIIA = "1.2.0"
+VERSIIA = "1.3.0"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -53,6 +62,7 @@ KESH = os.path.expanduser(os.environ.get("CODICES_CACHE", "~/.cache/codices"))
 VYKLIUCHENI = ("rus", "blr")  # Російська Федерація, Білорусь
 VYKL_SQL = "p.krajina NOT IN ('rus', 'blr')"
 VYKL_POVIDOMLENNIA = "Юрисдикції Російської Федерації та Білорусі виключено з роботи (правило проєкту СДІ)."
+HUDOC_PIDKAZKA = 'python3 -I <тека скіла praktyka-espl>/scripts/hudoc.py meta --zaiava {}'
 DZHERELO = ("Джерело: CODICES, Європейська комісія «За демократію через право» (Венеційська комісія), "
             "Рада Європи — https://codices.coe.int")
 
@@ -180,6 +190,37 @@ def pidpys(m):
     return f"{DZHERELO}. Індекс від {str(m.get('zibrano', '?'))[:10]}, précis: {m.get('precis', '?')}."
 
 
+def ye_tablytsia(con, nazva):
+    return con.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (nazva,)).fetchone() is not None
+
+
+def ye_kolonka(con, tablytsia, kolonka):
+    return any(r[1] == kolonka for r in con.execute(f"PRAGMA table_info({tablytsia})"))
+
+
+def vymahaie_skhemu2(con, shcho):
+    if not ye_tablytsia(con, "espl_posylannia"):
+        raise SystemExit(f"{shcho}: потрібен індекс схеми 2 (з 14.12.2026). Оновіть: indeks --onovyty "
+                         "(якщо реліз ще старий — повторіть після найближчої збірки).")
+
+
+def rubryky(con, kody):
+    """«код українська назва (англійська назва)» для списку кодів."""
+    if not kody:
+        return []
+    ukr = ye_kolonka(con, "tezaurus", "nazva_ukr")
+    rez = []
+    for k in kody:
+        r = con.execute(f"SELECT nazva_eng{', nazva_ukr' if ukr else ''} FROM tezaurus WHERE kod = ?", (k,)).fetchone()
+        if not r:
+            rez.append(k)
+            continue
+        e = chystyi(r[0])
+        u = chystyi(r[1]) if ukr and r[1] else ""
+        rez.append(f"{k} {u} ({e})" if u else f"{k} {e}")
+    return rez
+
+
 # ---------- допоміжне ----------
 def chystyi(t):
     if not t:
@@ -229,13 +270,14 @@ def vyvesty(riadky, kolonky, shliakh):
                 if c.value:
                     c.hyperlink = c.value
         shyryny = {"kod": 18, "data": 11, "krajina": 9, "sud": 28, "nomer": 16, "nazva": 70, "headnote": 90,
-                   "tezaurus": 40, "url": 30}
+                   "tezaurus": 30, "rubryky": 60, "espl": 30, "url": 30}
         for j, k in enumerate(kolonky, 1):
             ws.column_dimensions[openpyxl.utils.get_column_letter(j)].width = shyryny.get(k, 18)
         ws.freeze_panes = "A2"
         dz = wb.create_sheet("Джерело")
         dz.append([DZHERELO])
         dz.append(["Некомерційна неофіційна копія для освітніх і дослідницьких цілей; актуальні дані — codices.coe.int."])
+        dz.append(["Українські назви рубрик тезауруса — неофіційний переклад власника ресурсу; оригінальні назви не змінено."])
         wb.save(shliakh)
     else:
         with open(shliakh, "w", encoding="utf-8", newline="") as f:
@@ -294,7 +336,24 @@ def umovy_poshuku(a, con):
     if a.sud:
         umovy.append("p.sud LIKE ?")
         par.append(f"%{a.sud}%")
+    if getattr(a, "espl", None):
+        vymahaie_skhemu2(con, "--espl")
+        u, pr = umova_espl(a.espl)
+        umovy.append(f"p.id IN (SELECT precis_id FROM espl_posylannia e WHERE {u})")
+        par += pr
     return umovy, par
+
+
+def umova_espl(zapyt):
+    """Справа ЄСПЛ за номером заяви (кілька — через кому), кодом CODICES ECH-… чи частиною назви."""
+    q = zapyt.strip()
+    if re.fullmatch(r"\d{1,6}\s*/\s*\d{2}(\s*,\s*\d{1,6}\s*/\s*\d{2})*", q):
+        n = [f"{int(a)}/{b}" for a, b in re.findall(r"(\d{1,6})\s*/\s*(\d{2})", q)]
+        return f"e.nomer IN ({','.join('?' * len(n))})", n
+    if re.fullmatch(r"(?i)ECH-\d{4}-[0-9A-Z]{1,2}-\d{3}", q):
+        return "(e.kod_ech = ? OR e.nomer IN (SELECT nomer FROM espl_posylannia WHERE kod_ech = ? AND nomer IS NOT NULL))", \
+            [q.upper(), q.upper()]
+    return "lower(e.nazva) LIKE ?", [f"%{q.lower()}%"]
 
 
 def riadok(con, p, mova="eng", snipet=None):
@@ -302,14 +361,19 @@ def riadok(con, p, mova="eng", snipet=None):
         or con.execute("SELECT * FROM pereklad WHERE precis_id = ?", (p["id"],)).fetchone()
     tez = [r[0] for r in con.execute("SELECT kod FROM tezaurus_precis WHERE precis_id = ? ORDER BY kod", (p["id"],))]
     povni = json.loads(p["povni_teksty"] or "[]")
+    espl = []
+    if ye_tablytsia(con, "espl_posylannia"):
+        espl = [r[0] for r in con.execute("SELECT coalesce(nomer, kod_ech, nazva) FROM espl_posylannia WHERE precis_id = ? "
+                                          "ORDER BY rowid", (p["id"],))]
     return {"kod": p["kod"], "data": p["data"], "krajina": p["krajina"], "sud": p["sud"], "nomer": p["nomer"],
             "nazva": chystyi(t["nazva"]) if t else "", "headnote": chystyi(t["headnote"]) if t else "",
-            "tezaurus": "; ".join(tez), "povni_movy": ",".join(sorted({x["mova"] for x in povni})),
+            "tezaurus": "; ".join(tez), "rubryky": "; ".join(rubryky(con, tez)), "espl": "; ".join(espl),
+            "povni_movy": ",".join(sorted({x["mova"] for x in povni})),
             "fragment": snipet or "", "dodano": p["dodano"], "id": p["id"], "url": p["url"]}
 
 
-KOLONKY = ["kod", "data", "krajina", "sud", "nomer", "nazva", "headnote", "tezaurus", "povni_movy", "fragment",
-           "dodano", "id", "url"]
+KOLONKY = ["kod", "data", "krajina", "sud", "nomer", "nazva", "headnote", "tezaurus", "rubryky", "espl", "povni_movy",
+           "fragment", "dodano", "id", "url"]
 
 
 def k_poshuk(a):
@@ -387,6 +451,15 @@ def druk_kartky(d, mova, m=None, z_api=False):
         print("\nТезаурус:")
         for kod, nazva in d["tezaurus"]:
             print(f"  {kod} {nazva}")
+    if d.get("espl"):
+        print("\nПосилання на ЄСПЛ (розпізнано автоматично з «Cross-references», headnote і summary):")
+        for e in d["espl"]:
+            chastyny = [x for x in (e["nazva"], e["nomer"] and f"заява № {e['nomer']}", data_ua(e["data"]) if e["data"] else "",
+                                    e["kod_ech"]) if x]
+            print(f"  {', '.join(chastyny)}")
+        nomery = [e["nomer"] for e in d["espl"] if e["nomer"]]
+        if nomery:
+            print("  Рішення ЄСПЛ (скіл «praktyka-espl»): " + HUDOC_PIDKAZKA.format(",".join(dict.fromkeys(nomery))))
     if d["pokazhchyk"]:
         print("\nКлючові слова (алфавітний покажчик):")
         for x in d["pokazhchyk"]:
@@ -406,35 +479,51 @@ def k_kartka(a):
         raise SystemExit(f"У індексі немає {a.kod}. Якщо précis новий — спробуйте: zhyvo {a.kod}")
     kr = con.execute("SELECT * FROM krainy WHERE kod = ?", (p["krajina"],)).fetchone()
     per = {r["mova"]: dict(r) for r in con.execute("SELECT * FROM pereklad WHERE precis_id = ?", (p["id"],))}
-    tez = [(r["kod"], r["shliakh_eng"]) for r in con.execute(
-        "SELECT tp.kod, t.shliakh_eng FROM tezaurus_precis tp LEFT JOIN tezaurus t ON t.kod = tp.kod "
-        "WHERE tp.precis_id = ? ORDER BY tp.kod", (p["id"],))]
+    ukr = ye_kolonka(con, "tezaurus", "nazva_ukr")
+    tez = [(r["kod"], (f"{r['nazva_ukr']} ({r['shliakh_eng']})" if ukr and r["nazva_ukr"] else r["shliakh_eng"]))
+           for r in con.execute(
+        f"SELECT tp.kod, t.shliakh_eng{', t.nazva_ukr' if ukr else ''} FROM tezaurus_precis tp "
+        "LEFT JOIN tezaurus t ON t.kod = tp.kod WHERE tp.precis_id = ? ORDER BY tp.kod", (p["id"],))]
+    espl = [dict(r) for r in con.execute("SELECT nomer, nazva, data, kod_ech FROM espl_posylannia WHERE precis_id = ? "
+                                         "ORDER BY rowid", (p["id"],))] if ye_tablytsia(con, "espl_posylannia") else []
     pok = [r[0] for r in con.execute("SELECT lantsiuh FROM pokazhchyk WHERE precis_id = ? AND mova = ? ORDER BY poriadok",
                                      (p["id"], a.mova))]
     d = dict(p)
     d.update({"krajina_nazva": kr["nazva_eng"] if kr else p["krajina"], "pereklady": per, "tezaurus": tez,
-              "pokazhchyk": pok, "povni": json.loads(p["povni_teksty"] or "[]")})
+              "pokazhchyk": pok, "povni": json.loads(p["povni_teksty"] or "[]"), "espl": espl})
     druk_kartky(d, a.mova, m)
 
 
 def k_tezaurus(a):
     con, m = zjednannia()
     q = a.zapyt.strip()
+    ukr = ye_kolonka(con, "tezaurus", "nazva_ukr")
     if re.fullmatch(r"\d+(\.\d+)*", q):
         rows = con.execute("SELECT * FROM tezaurus WHERE kod = ? OR kod LIKE ? ORDER BY kod", (q, q + ".%")).fetchall()
+        rows.sort(key=lambda r: [int(x) for x in r["kod"].split(".")])
     else:
-        rows = con.execute("SELECT * FROM tezaurus WHERE nazva_eng LIKE ? OR nazva_fra LIKE ? OR prymitka_eng LIKE ? "
-                           "ORDER BY kod", (f"%{q}%",) * 3).fetchall()
+        # без урахування регістру й для кирилиці (lower() SQLite працює лише з латиницею)
+        qf = q.casefold()
+        rows = [r for r in con.execute("SELECT * FROM tezaurus").fetchall()
+                if any(qf in (r[k] or "").casefold() for k in ("nazva_eng", "nazva_fra", "prymitka_eng")
+                       + (("nazva_ukr",) if ukr else ()))]
+        rows.sort(key=lambda r: [int(x) for x in r["kod"].split(".")])
     if not rows:
-        raise SystemExit(f"Рубрик за «{q}» не знайдено (тезаурус англійською й французькою; спробуйте англійське слово).")
+        raise SystemExit(f"Рубрик за «{q}» не знайдено (тезаурус англійською, французькою"
+                         f"{' й українською' if ukr else ''}; спробуйте інше слово чи його частину).")
     for r in rows[:a.limit]:
         n = con.execute("SELECT count(DISTINCT tp.precis_id) FROM tezaurus_precis tp JOIN precis p ON p.id = tp.precis_id "
                         f"WHERE (tp.kod = ? OR tp.kod LIKE ?) AND {VYKL_SQL}",
                         (r["kod"], r["kod"] + ".%")).fetchone()[0]
-        vidstup = ("  " * max((r["riven"] or 1) - (rows[0]["riven"] or 1), 0) + "· ") if re.fullmatch(r"\d+(\.\d+)*", q) else ""
-        print(f"{vidstup}{r['kod']}  {r['shliakh_eng'] if not vidstup else r['nazva_eng']}  — précis: {n}")
+        derevo = bool(re.fullmatch(r"\d+(\.\d+)*", q))
+        vidstup = ("  " * max((r["riven"] or 1) - (rows[0]["riven"] or 1), 0) + "· ") if derevo else ""
+        eng = chystyi(r["nazva_eng"] if derevo or (ukr and r["nazva_ukr"]) else r["shliakh_eng"])
+        u = chystyi((r["nazva_ukr"] if derevo else r["shliakh_ukr"]) or "") if ukr else ""
+        print(f"{vidstup}{r['kod']}  {u + ' (' + eng + ')' if u else eng}  — précis: {n}")
     if len(rows) > a.limit:
         log(f"Показано {a.limit} з {len(rows)} рубрик (--limit)")
+    if ukr:
+        log("Українські назви рубрик — неофіційний переклад власника ресурсу; в дужках — оригінальна назва CODICES.")
 
 
 def k_krainy(a):
@@ -450,16 +539,131 @@ def k_krainy(a):
 def k_novi(a):
     con, m = zjednannia()
     poch = m.get("pochatok_dodano")
-    if poch and a.z < poch:
+    if poch and a.z <= poch:
         log(f"Увага: облік появи précis ведеться з {poch}; усе, що було на той день, має дату появи {poch}.")
-    rows = con.execute(f"SELECT * FROM precis p WHERE dodano > ? AND {VYKL_SQL} ORDER BY dodano DESC, data DESC", (a.z,)).fetchall()
+    umovy, par = ["p.dodano >= ?", VYKL_SQL], [a.z]
+    if a.do:
+        umovy.append("p.dodano < ?")
+        par.append(a.do)
+    if a.tezaurus:
+        kody = [x.strip() for x in a.tezaurus.split(",") if x.strip()]
+        umovy.append("p.id IN (SELECT precis_id FROM tezaurus_precis WHERE "
+                     + " OR ".join("(kod = ? OR kod LIKE ?)" for _ in kody) + ")")
+        for k in kody:
+            par += [k, k + ".%"]
+    rows = con.execute(f"SELECT * FROM precis p WHERE {' AND '.join(umovy)} ORDER BY p.dodano DESC, p.data DESC", par).fetchall()
     riadky = [riadok(con, r) for r in rows]
     if a.vyvid:
         vyvesty(riadky, KOLONKY, a.vyvid)
     else:
         for x in riadky:
             print(f"{x['dodano']} | {x['kod']} | {data_ua(x['data'])} | {x['sud']} | {x['nazva'][:200]}")
-    log(f"Нових précis після {a.z}: {len(riadky)}")
+            print(f"   рубрики: {x['rubryky'][:400]} | {x['url']}")
+    log(f"Нових précis з {a.z}" + (f" до {a.do}" if a.do else "") + (f" (рубрики {a.tezaurus})" if a.tezaurus else "")
+        + f": {len(riadky)}")
+    log(pidpys(m))
+
+
+def k_espl(a):
+    con, m = zjednannia()
+    vymahaie_skhemu2(con, "espl")
+    umovy, par = [VYKL_SQL], []
+    if not a.z_espl:
+        umovy.append("p.krajina <> 'ech'")
+    if a.kontynent:
+        umovy.append("p.krajina IN (SELECT kod FROM krainy WHERE lower(kontynent) LIKE ?)")
+        par.append(f"%{a.kontynent.lower()}%")
+    dod = "".join(" AND " + u for u in umovy)
+    if a.naichastishi:
+        # одна справа — кілька номерів заяв (Engel and Others…): номери з одного пункту посилання й однаковий код ECH-…
+        # зводяться в одну справу
+        batko = {}
+
+        def koren(x):
+            while batko.setdefault(x, x) != x:
+                batko[x] = batko[batko[x]]
+                x = batko[x]
+            return x
+
+        rows = con.execute("SELECT e.precis_id, e.nomer, e.kod_ech, e.nazva, e.riadok, p.krajina FROM espl_posylannia e "
+                           f"JOIN precis p ON p.id = e.precis_id WHERE 1 = 1 {dod}", par).fetchall()
+        punkty, pary = {}, {}
+        for r in rows:
+            k = ("n:" + r["nomer"]) if r["nomer"] else ("k:" + r["kod_ech"]) if r["kod_ech"] else "z:" + (r["nazva"] or "").lower()
+            koren(k)
+            if r["nomer"] and r["kod_ech"]:
+                pary.setdefault((r["kod_ech"], r["nomer"]), set()).add(r["precis_id"])
+            pk = (r["precis_id"], r["riadok"], (r["nazva"] or "").lower())
+            if pk in punkty and r["nomer"]:
+                batko[koren(punkty[pk])] = koren(k)
+            elif r["nomer"]:
+                punkty[pk] = k
+        # код ECH-… і номер — одна справа, лише якщо так їх поєднали щонайменше два précis (у джерелі трапляються
+        # хибні коди при сусідніх справах)
+        for (kod, nomer), pr in pary.items():
+            if len(pr) >= 2:
+                batko[koren("k:" + kod)] = koren("n:" + nomer)
+        spravy = {}
+        for r in rows:
+            k = ("n:" + r["nomer"]) if r["nomer"] else ("k:" + r["kod_ech"]) if r["kod_ech"] else "z:" + (r["nazva"] or "").lower()
+            s_ = spravy.setdefault(koren(k), {"precis": set(), "krainy": set(), "nazvy": {}, "nomery": set(), "kody": set()})
+            s_["precis"].add(r["precis_id"])
+            s_["krainy"].add(r["krajina"])
+            if r["nazva"]:
+                s_["nazvy"][r["nazva"]] = s_["nazvy"].get(r["nazva"], 0) + 1
+            if r["nomer"]:
+                s_["nomery"].add(r["nomer"])
+            if r["kod_ech"] and (not r["nomer"] or len(pary.get((r["kod_ech"], r["nomer"]), ())) >= 2):
+                s_["kody"].add(r["kod_ech"])
+        top = sorted(spravy.values(), key=lambda x: (-len(x["precis"]), -len(x["krainy"])))[:a.limit]
+        riadky = []
+        for i, x in enumerate(top, 1):
+            nazva = max(x["nazvy"], key=lambda n: (x["nazvy"][n], -len(n))) if x["nazvy"] else ""
+            nomery = ", ".join(sorted(x["nomery"], key=lambda n: (int(n.split("/")[1]) < 50, n)))
+            riadky.append({"n": i, "sprava": nazva, "nomery": nomery, "kody_codices": ", ".join(sorted(x["kody"])),
+                           "precis": len(x["precis"]), "yurysdyktsii": len(x["krainy"])})
+            if not a.vyvid:
+                print(f"{i:>3}. {nazva or '—'} | заява № {nomery or '—'}"
+                      f"{' | ' + ', '.join(sorted(x['kody'])) if x['kody'] else ''} | précis: {len(x['precis'])}, "
+                      f"юрисдикцій: {len(x['krainy'])}")
+        if a.vyvid:
+            vyvesty(riadky, ["n", "sprava", "nomery", "kody_codices", "precis", "yurysdyktsii"], a.vyvid)
+        log("Підрахунок — за справою (номери заяв однієї справи зведено); précis самого ЄСПЛ "
+            + ("враховано" if a.z_espl else "не враховано (--z-espl — врахувати)") + ".")
+        log(pidpys(m))
+        return
+    if not a.zapyt:
+        raise SystemExit("Вкажіть номер заяви, назву справи чи код ECH-… або --naichastishi.")
+    u, pr = umova_espl(a.zapyt)
+    rows = con.execute(
+        "SELECT p.*, e.nomer AS e_nomer, e.nazva AS e_nazva, e.sposib AS e_sposib FROM espl_posylannia e "
+        f"JOIN precis p ON p.id = e.precis_id WHERE {u}{dod} "
+        "ORDER BY (SELECT nazva_eng FROM krainy WHERE kod = p.krajina), p.data", pr + par).fetchall()
+    bachyv, vybir = set(), []
+    for r in rows:
+        if r["id"] not in bachyv:
+            bachyv.add(r["id"])
+            vybir.append(r)
+    spravy = sorted({f"{r['e_nazva'] or '—'} (№ {r['e_nomer'] or '—'})" for r in vybir})
+    riadky = [dict(riadok(con, r), espl_sprava=f"{r['e_nazva'] or ''} {r['e_nomer'] or ''}".strip()) for r in vybir]
+    if a.vyvid:
+        vyvesty(riadky, KOLONKY + ["espl_sprava"], a.vyvid)
+    else:
+        krajina = None
+        for r, x in zip(vybir, riadky):
+            if r["krajina"] != krajina:
+                krajina = r["krajina"]
+                kr = con.execute("SELECT nazva_eng FROM krainy WHERE kod = ?", (krajina,)).fetchone()
+                print(f"\n{kr[0] if kr else krajina}:")
+            print(f"  {x['kod']} | {data_ua(x['data'])} | {x['sud']} | № {x['nomer']}")
+            print(f"     {x['nazva'][:200]}")
+            print(f"     посилання: {x['espl_sprava']} ({'блок «Cross-references»' if r['e_sposib'] == 'blok' else 'текст précis'}) | {x['url']}")
+    log(f"Справи ЄСПЛ за запитом: {'; '.join(spravy[:10])}{' …' if len(spravy) > 10 else ''}")
+    log(f"Précis, що посилаються: {len(vybir)}" + ("" if a.z_espl else " (без précis самого ЄСПЛ; --z-espl — з ними)"))
+    nomery = sorted({r["e_nomer"] for r in vybir if r["e_nomer"]})
+    if nomery:
+        log("Саме рішення ЄСПЛ (скіл «praktyka-espl»): " + HUDOC_PIDKAZKA.format(",".join(nomery[:5])))
+    log("Посилання розпізнано автоматично з полів précis; перевіряйте за карткою (kartka).")
     log(pidpys(m))
 
 
@@ -526,7 +730,7 @@ def k_tekst(a):
         rows = [r for r in rows if r["mova"] == a.mova] or rows
     if not rows:
         povni = json.loads(p["povni_teksty"] or "[]")
-        raise SystemExit(f"Повного тексту англійською чи українською для {p['kod']} в індексі немає. "
+        raise SystemExit(f"Повного тексту англійською, українською чи французькою для {p['kod']} в індексі немає. "
                          + ("Є іншими мовами: " + "; ".join(f"{x['mova']}: https://codices.coe.int/api/staticFiles/{x['shliakh']}"
                                                           for x in povni) if povni else "На сайті повного тексту немає."))
     r = rows[0]
@@ -577,7 +781,7 @@ def main():
     s.add_argument("--tekst")
     s.add_argument("--pole", help="nazva,headnote,summary,pokazhchyk,tezaurus")
     s.add_argument("--de", choices=["precis", "povnyi"], default="precis", help="де шукати --tekst: précis чи повні тексти")
-    s.add_argument("--mova-tekstu", choices=["eng", "ukr"], help="мова повного тексту (з --de povnyi)")
+    s.add_argument("--mova-tekstu", choices=["eng", "ukr", "fra"], help="мова повного тексту (з --de povnyi)")
     s.add_argument("--krajina")
     s.add_argument("--kontynent")
     s.add_argument("--vid")
@@ -586,6 +790,7 @@ def main():
     s.add_argument("--pokazhchyk")
     s.add_argument("--sud")
     s.add_argument("--mova", choices=["eng", "fra"])
+    s.add_argument("--espl", help="précis, що посилаються на справу ЄСПЛ: номер заяви, код ECH-… чи частина назви")
     s.add_argument("--limit", type=int, default=30)
     s.add_argument("--vyvid")
     s.set_defaults(f=k_poshuk)
@@ -601,12 +806,22 @@ def main():
     s.add_argument("slovo", nargs="?")
     s.set_defaults(f=k_krainy)
     s = sp.add_parser("novi")
-    s.add_argument("--z", required=True)
+    s.add_argument("--z", required=True, help="з дати (включно), РРРР-ММ-ДД")
+    s.add_argument("--do", help="до дати (не включно), РРРР-ММ-ДД")
+    s.add_argument("--tezaurus", help="лише précis цих рубрик (з підрубриками; кілька — через кому)")
     s.add_argument("--vyvid")
     s.set_defaults(f=k_novi)
+    s = sp.add_parser("espl")
+    s.add_argument("zapyt", nargs="?", help="номер заяви (28541/95), код ECH-… чи частина назви справи")
+    s.add_argument("--naichastishi", action="store_true", help="найчастіше цитовані справи ЄСПЛ")
+    s.add_argument("--kontynent")
+    s.add_argument("--z-espl", action="store_true", help="враховувати й précis самого ЄСПЛ")
+    s.add_argument("--limit", type=int, default=30)
+    s.add_argument("--vyvid")
+    s.set_defaults(f=k_espl)
     s = sp.add_parser("tekst")
     s.add_argument("kod")
-    s.add_argument("--mova", choices=["eng", "ukr"])
+    s.add_argument("--mova", choices=["eng", "ukr", "fra"])
     s.add_argument("--shukaty")
     s.add_argument("--kontekst", type=int, default=400)
     s.add_argument("--vyvid")
