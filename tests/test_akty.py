@@ -53,8 +53,9 @@ class PobudovaAktiv(unittest.TestCase):
                 with gzip.open(f, "wt", encoding="utf-8") as fo:
                     json.dump(d, fo)
             m = zbir.pobuduvaty_akty(kesh, vykhid, [KONST, KONST_FRA], [ZAKON])
-            self.assertEqual((m["konstytutsii"], m["zakony"], m["statei"]), (1, 1, 2))
-            self.assertEqual(len(m["bez_eng"]), 1)  # конституція лише французькою — не береться (мова — англійська)
+            self.assertEqual((m["konstytutsii"], m["zakony"], m["statei"]), (2, 1, 3))
+            # конституція лише французькою — береться французькою; у документі з англійською французькі статті не беруться
+            self.assertEqual(len(m["fra"]), 1)
             con = sqlite3.connect(os.path.join(vykhid, "codices_akty.sqlite"))
             r = con.execute("SELECT nazva, tekst, rozdil FROM vuzol WHERE vyd = 'stattia' AND akt_id = 'c1'").fetchall()
             self.assertEqual(r, [("83.", "Judges shall be independent.", "Section 6 Courts")])
@@ -62,6 +63,8 @@ class PobudovaAktiv(unittest.TestCase):
             self.assertEqual(con.execute("SELECT rik_zmin, zmineno, url FROM akt WHERE id = 'c1'").fetchone(),
                              ("1998", "2024-03-26", "https://codices.coe.int/codices/documents/constitution/c1"))
             self.assertEqual(con.execute("SELECT rozdil FROM vuzol WHERE vuzol_id = 'p2'").fetchone(), ("Chapter I",))
+            self.assertEqual(con.execute("SELECT mova FROM akt ORDER BY id").fetchall(), [("eng",), ("fra",), ("eng",)])
+            self.assertEqual(con.execute("SELECT count(*) FROM vuzol WHERE tekst LIKE 'Seulement%'").fetchone()[0], 0)
             n = con.execute("SELECT count(*) FROM vuzol_poshuk WHERE vuzol_poshuk MATCH 'independent'").fetchone()[0]
             self.assertEqual(n, 2)
 

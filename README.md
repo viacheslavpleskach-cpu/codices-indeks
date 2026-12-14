@@ -99,8 +99,9 @@ python3 -I zbir.py --kesh kesh --vykhid vykhid --limit-khv 320    # повний
   (найпізніший рік у примітках; позначено в 63 з 170 конституцій).
 - Щотижня береться перелік конституцій (1 запит), а документ перезавантажується лише тоді, коли змінилися `version`
   чи `validityDate`; закони — усі (6 запитів).
-- Мова — англійська; документи без англійського тексту (20 конституцій, переважно франкомовних держав, і 17 законів)
-  не беруться. Російська Федерація й Білорусь — не беруться. Україну `codices.py` не видає: джерело —
+- Мова — англійська, а для документів без англійського тексту — французька (18 конституцій, переважно франкомовних
+  держав, зокрема Люксембург; 16 законів, які перелік `/law` віддає без перекладу, дочитуються окремо `GET /law/{id}`);
+  у БД — `akt.mova`. Російська Федерація й Білорусь — не беруться. Україну `codices.py` не видає: джерело —
   «npa-redaktsii».
 - Сторінка документа на сайті — `https://codices.coe.int/codices/documents/constitution/<constitutionId>`
   (`…/law/<id>`) — за маршрутами коду сайту.
@@ -145,7 +146,7 @@ python3 -I codices.py poshuk --espl 76639/11 --kontynent Europe
 python3 -I codices.py tekst FRA-2026-1-003 --mova fra --shukaty "décision"
 python3 -I codices.py akty --krajina ger                       # конституції й закони держави
 python3 -I codices.py akt lat --stattia 83                     # стаття конституції
-python3 -I codices.py porivniannia --tezaurus 4.7.4.1.6 --kontynent Europe --vyvid r.xlsx
+python3 -I codices.py porivniannia --tezaurus 4.7.4.1.6 --tekst '"judges shall be independent"' --kontynent Europe --vyvid r.xlsx   # рубрика АБО фраза
 python3 -I codices.py poshuk --de akty --tekst '"Judicial Council"' --kontynent Europe
 python3 -I codices.py kartka LAT-2016-1-002 --akty              # + статті конституції з тими самими рубриками
 python3 -I codices.py poshuk --de povnyi --tekst 'NEAR(judge disciplinary, 5)' --mova-tekstu eng
