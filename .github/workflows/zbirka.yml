@@ -43,6 +43,22 @@ jobs:
         with:
           path: kesh
           key: codices-kesh-${{ github.run_id }}
+      - name: Видалити попередні кеші карток
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Лише якщо новий кеш точно збережено: інакше старий — єдина копія карток.
+          novyi="codices-kesh-${{ github.run_id }}"
+          if gh api "repos/$GH_REPO/actions/caches?key=$novyi" --jq '.actions_caches[].key' | grep -qx "$novyi"; then
+            gh api --paginate "repos/$GH_REPO/actions/caches?key=codices-kesh-&per_page=100" \
+              --jq ".actions_caches[] | select(.key != \"$novyi\") | .id" | while read -r id; do
+                gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" && echo "Видалено кеш $id"
+              done
+          else
+            echo "Новий кеш $novyi не знайдено — попередні не видаляю."
+          fi
       - name: Опублікувати реліз (індекс повний)
         if: steps.zbir.outputs.kod == '0'
         env:
