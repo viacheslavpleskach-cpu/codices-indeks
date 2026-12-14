@@ -23,9 +23,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Кеш карток — відновити
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: kesh
           key: codices-kesh-${{ github.run_id }}
@@ -39,7 +39,7 @@ jobs:
           echo "kod=$?" >> "$GITHUB_OUTPUT"
       - name: Кеш карток — зберегти
         if: always()
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: kesh
           key: codices-kesh-${{ github.run_id }}
@@ -66,7 +66,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           if ! gh release view indeks >/dev/null 2>&1; then
-            gh release create indeks --title "Індекс CODICES" --target "$GITHUB_SHA" \
+            gh release create indeks --title "Індекс CODICES" \
               --notes "Індекс précis CODICES (SQLite + FTS5) для скрипта codices.py. Джерело: CODICES, Венеційська комісія, Рада Європи — https://codices.coe.int. Некомерційна неофіційна копія для освітніх і дослідницьких цілей; комерційне використання заборонено. Умови — README."
           fi
           gh release upload indeks vykhid/codices.sqlite.xz vykhid/meta.json --clobber
