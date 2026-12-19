@@ -133,6 +133,9 @@ CODICES [ECH-…] доповнюється номером заяви й назв
 
 ## Пошук
 
+З codices.py 1.5.0 (19.12.2026): дати `--vid` / `--do` / `--z` — РРРР-ММ-ДД, ДД.ММ.РРРР чи РРРР; невідомі `--krajina` (приймається й англійська назва держави), `--kontynent`, `--tezaurus`, `--pole` — помилка з підказкою; слова з дефісом, апострофом чи косою рискою в `--tekst` беруться в лапки самі; `espl <номер заяви>` знаходить і посилання без номера (за назвою, під якою справу названо з номером), назва — без діакритики; `tekst --shukaty` повідомляє, якщо точної фрази немає. Тести розбору введення — sdi-tools `tests/test_praktyka.py`.
+
+
 ```bash
 python3 -I codices.py indeks --onovyty
 python3 -I codices.py poshuk --tekst '"judicial independence" OR (judge* AND disciplin*)' --krajina ukr,lat

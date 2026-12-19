@@ -61,7 +61,7 @@ import textwrap
 import time
 import urllib.request
 
-VERSIIA = "1.4.1"
+VERSIIA = "1.5.0"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -237,6 +237,7 @@ def zjednannia():
         log(f"УВАГА: індекс неповний (бракує карток: {m.get('brakuie', '?')}; юрисдикцій: {m.get('yurysdyktsii', '?')}).")
     con = sqlite3.connect(f"file:{f_db()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
+    con.create_function("bez_diakrytyky", 1, bez_diakrytyky, deterministic=True)
     return con, m
 
 
@@ -303,6 +304,7 @@ def znaity(con, kod):
 
 
 def vyvesty(riadky, kolonky, shliakh):
+    teka_dlia(shliakh)
     if shliakh.endswith(".xlsx"):
         try:
             import openpyxl
@@ -340,6 +342,107 @@ def vyvesty(riadky, kolonky, shliakh):
             for r in riadky:
                 w.writerow({k: (str(r.get(k, "")).replace("\n", " ").replace("\t", " ")) for k in kolonky})
     log(f"Записано: {shliakh} ({len(riadky)} рядків)")
+
+
+# ---------- перевірка введення (з 19.12.2026; ті самі правила — у hudoc.py і cjeu.py) ----------
+def data_iso(s, nazva="--vid"):
+    """Дата РРРР-ММ-ДД, ДД.ММ.РРРР чи РРРР → РРРР-ММ-ДД; неіснуюча дата чи інший формат — помилка (раніше фільтр
+    мовчки зникав: дати порівнювалися як рядки, і «01.01.2020» пропускала все)."""
+    if not s:
+        return s
+    t = s.strip()
+    m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", t)
+    if m:
+        r, mi, d = m.groups()
+    elif re.fullmatch(r"(\d{1,2})\.(\d{1,2})\.(\d{4})", t):
+        d, mi, r = t.split(".")
+    elif re.fullmatch(r"\d{4}", t):
+        r, mi, d = t, "12" if nazva == "--do" else "1", "31" if nazva == "--do" else "1"
+    else:
+        raise SystemExit(f"{nazva}: «{s}» — дата має бути РРРР-ММ-ДД, ДД.ММ.РРРР або РРРР")
+    try:
+        return dt.date(int(r), int(mi), int(d)).isoformat()
+    except ValueError:
+        raise SystemExit(f"{nazva}: «{s}» — такої дати немає")
+
+
+def teka_dlia(shliakh):
+    """Створює теку для файла виводу (раніше — FileNotFoundError з traceback)."""
+    d = os.path.dirname(os.path.abspath(shliakh or "."))
+    if shliakh and not os.path.isdir(d):
+        os.makedirs(d, exist_ok=True)
+
+
+DEFISY = str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u00ad": ""})
+APOSTROFY = str.maketrans({c: "'" for c in "’ʼ`´‘′"})
+
+
+def fts_zapyt(q):
+    """Запит FTS5: слова з дефісом, апострофом чи косою рискою поза лапками беруться в лапки (FTS5 читає «self-government»
+    як стовпець «government», а «judge's» — як помилку синтаксису); нерозривні дефіси й варіанти апострофа зводяться."""
+    q = (q or "").translate(DEFISY).translate(APOSTROFY)
+    chastyny = re.split(r'("[^"]*")', q)
+    for i, ch in enumerate(chastyny):
+        if i % 2:
+            continue
+        chastyny[i] = re.sub(r"(?<![\w\"])(\w+(?:[-'/]\w+)+)(\*?)(?![\w\"])",
+                             lambda m: f'"{m.group(1)}"' + m.group(2), ch)
+    return "".join(chastyny)
+
+
+def bez_diakrytyky(s):
+    """Для порівняння назв: «Ástráðsson» → «astradsson» (ð, þ, ø, ł, đ, ß — теж)."""
+    import unicodedata
+    s = (s or "").lower().translate(str.maketrans({"ð": "d", "þ": "th", "ø": "o", "ł": "l", "đ": "d", "ß": "ss", "æ": "ae", "œ": "oe"}))
+    return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c))
+
+
+KONTYNENTY = {"Europe": ["europa", "європа", "eu"], "Americas": ["america", "америка"], "Africa": ["африка"],
+              "Asia": ["азія", "азия"]}
+POLIA = ("nazva", "headnote", "summary", "pokazhchyk", "tezaurus")
+
+
+def pereviryty_argumenty(a):
+    """Невідомі значення фільтрів — помилка з переліком, а не «Знайдено: 0»; дати й запит — до канонічної форми."""
+    for nazva in ("vid", "do", "z"):
+        if getattr(a, nazva, None):
+            setattr(a, nazva, data_iso(getattr(a, nazva), "--" + nazva))
+    if getattr(a, "vid", None) and getattr(a, "do", None) and a.vid > a.do:
+        raise SystemExit(f"--vid {a.vid} пізніше за --do {a.do}")
+    if getattr(a, "tekst", None):
+        a.tekst = fts_zapyt(a.tekst)
+    if getattr(a, "pole", None):
+        zaivi = [x for x in a.pole.split(",") if x.strip() and x.strip() not in POLIA]
+        if zaivi:
+            raise SystemExit(f"--pole: «{', '.join(zaivi)}» — можливі: {', '.join(POLIA)}")
+    potribna_bd = any(getattr(a, x, None) for x in ("krajina", "kontynent", "tezaurus"))
+    if not potribna_bd:
+        return
+    con, _ = zjednannia()
+    if getattr(a, "kontynent", None):
+        dozv = [r[0] for r in con.execute("SELECT DISTINCT kontynent FROM krainy WHERE kontynent IS NOT NULL ORDER BY 1")]
+        z = a.kontynent.strip().lower()
+        kanon = next((d for d in dozv if d.lower() == z), None) or next((k for k, v in KONTYNENTY.items() if z in v), None)
+        if not kanon:
+            raise SystemExit(f"--kontynent: «{a.kontynent}» — можливі: {', '.join(dozv)}")
+        a.kontynent = kanon
+    if getattr(a, "krajina", None):
+        kody = {r[0]: r[1] for r in con.execute("SELECT kod, nazva_eng FROM krainy")}
+        za_nazvoiu = {bez_diakrytyky(v): k for k, v in kody.items() if v}
+        vyhid = []
+        for x in [x.strip() for x in a.krajina.split(",") if x.strip()]:
+            k = x.lower()
+            if k in kody or k in VYKLIUCHENI:
+                vyhid.append(k)
+            elif bez_diakrytyky(x) in za_nazvoiu:
+                vyhid.append(za_nazvoiu[bez_diakrytyky(x)])
+            else:
+                raise SystemExit(f"--krajina: «{x}» — немає такого коду CODICES; знайти код: krainy {x}")
+        a.krajina = ",".join(vyhid)
+    if getattr(a, "tezaurus", None):
+        for k in [x.strip() for x in a.tezaurus.split(",") if x.strip()]:
+            if not con.execute("SELECT 1 FROM tezaurus WHERE kod = ? OR kod LIKE ? LIMIT 1", (k, k + ".%")).fetchone():
+                raise SystemExit(f"--tezaurus: рубрики «{k}» немає; знайти код: tezaurus <слово>")
 
 
 # ---------- команди ----------
@@ -400,14 +503,17 @@ def umovy_poshuku(a, con):
 
 def umova_espl(zapyt):
     """Справа ЄСПЛ за номером заяви (кілька — через кому), кодом CODICES ECH-… чи частиною назви."""
-    q = zapyt.strip()
-    if re.fullmatch(r"\d{1,6}\s*/\s*\d{2}(\s*,\s*\d{1,6}\s*/\s*\d{2})*", q):
-        n = [f"{int(a)}/{b}" for a, b in re.findall(r"(\d{1,6})\s*/\s*(\d{2})", q)]
-        return f"e.nomer IN ({','.join('?' * len(n))})", n
+    q = re.sub(r"(?i)\b(?:no|nos)\.\s*|№\s*", "", zapyt.strip()).translate(DEFISY)
+    if re.fullmatch(r"\d{1,6}\s*[/-]\s*(?:\d{2}|\d{4})(\s*,\s*\d{1,6}\s*[/-]\s*(?:\d{2}|\d{4}))*", q):
+        n = [f"{int(a)}/{b[-2:]}" for a, b in re.findall(r"(\d{1,6})\s*[/-]\s*(\d{4}|\d{2})", q)]
+        mitky = ",".join("?" * len(n))
+        # посилання без номера заяви (лише назва) — за назвою, під якою ту саму справу названо з номером
+        return (f"(e.nomer IN ({mitky}) OR (e.nomer IS NULL AND lower(e.nazva) IN "
+                f"(SELECT DISTINCT lower(nazva) FROM espl_posylannia WHERE nomer IN ({mitky}) AND nazva IS NOT NULL)))"), n + n
     if re.fullmatch(r"(?i)ECH-\d{4}-[0-9A-Z]{1,2}-\d{3}", q):
         return "(e.kod_ech = ? OR e.nomer IN (SELECT nomer FROM espl_posylannia WHERE kod_ech = ? AND nomer IS NOT NULL))", \
             [q.upper(), q.upper()]
-    return "lower(e.nazva) LIKE ?", [f"%{q.lower()}%"]
+    return "bez_diakrytyky(e.nazva) LIKE ?", [f"%{bez_diakrytyky(q)}%"]
 
 
 def riadok(con, p, mova="eng", snipet=None):
@@ -1062,10 +1168,12 @@ def k_tekst(a):
     t = r["tekst"]
     if a.shukaty:
         slova = [w for w in re.findall(r"\w+", a.shukaty.lower()) if w]
-        fraza = a.shukaty.strip().strip('"').lower()
-        tl = t.lower()
+        fraza = a.shukaty.strip().strip('"').lower().translate(DEFISY).translate(APOSTROFY)
+        tl = t.lower().translate(str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u00ad": " "})).translate(APOSTROFY)
         mistsia = [mt.start() for mt in re.finditer(re.escape(fraza), tl)]
         if not mistsia and slova:
+            log(f"Точної фрази «{a.shukaty}» у тексті немає; показано місця, де поруч є всі її слова "
+                f"(це не цитата фрази — перед цитуванням прочитати фрагмент).")
             mistsia = [mt.start() for mt in re.finditer(re.escape(slova[0]), tl)
                        if all(w in tl[max(0, mt.start() - a.kontekst): mt.start() + a.kontekst] for w in slova)]
         print(zag)
@@ -1179,6 +1287,7 @@ def main():
     s.add_argument("--mova", default="eng", choices=["eng", "fra"])
     s.set_defaults(f=k_zhyvo)
     a = ap.parse_args()
+    pereviryty_argumenty(a)
     a.f(a)
 
 
