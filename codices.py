@@ -2,6 +2,16 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
+Версія 1.6.0 (20.12.2026, аудит «Судова практика у документах ВРП», етап 4):
+  № 22 — повнота індексу окремо для переліку (розбіжність із лічильником сайту), карток і текстів — у попередженні й indeks;
+  № 23 — espl і poshuk --espl: точні посилання (за номером заяви чи кодом ECH) окремо від припущень за назвою справи,
+         які в лічбу не входять; назва, якою названо різні заяви, — неоднозначна, припущенням не стає; zhyvo — лише
+         точний код précis (неоднозначний префікс — помилка з кандидатами) і перевірка, що API повернув запитаний UUID;
+  № 32 — SHA-256 обов'язковий для кожного файла релізу; локальний файл перевіряється на зміну; новий індекс
+         активується лише після перевірки (інакше — попередній);
+  № 33 — один клієнт для codices.coe.int: пауза ≥ 1 с перед кожним запитом, обмежені повтори на 429/5xx
+         (Retry-After), зупинка на блокуванні, кеш zhyvo на 24 год;
+  № 34 — нуль збігів --tekst: кількості за ширшими варіантами запиту.
 Версія 1.4.1 (14.12.2026): porivniannia --tekst (рубрика АБО фраза), мова документа (французькою — де немає англійської)
 Версія 1.4.0 (14.12.2026): конституції й закони (akty, akt, porivniannia, poshuk --de akty, kartka --akty)
 Версія 1.3.0 (14.12.2026): посилання на справи ЄСПЛ (команда espl, poshuk --espl, блок у kartka), українські назви
@@ -59,9 +69,11 @@ import sqlite3
 import sys
 import textwrap
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
-VERSIIA = "1.5.0"
+VERSIIA = "1.6.0"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -105,41 +117,123 @@ def zavantazhyty(url, shliakh):
     os.replace(shliakh + ".tmp", shliakh)
 
 
+class KomplektNeAktyvovano(Exception):
+    """Новий файл релізу не перевірено — не активується (лишається попередній)."""
+
+
+def sha_failu(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def vidbytok(p):
+    st = os.stat(p)
+    return [st.st_size, st.st_mtime_ns]
+
+
+def lok_stan():
+    p = os.path.join(KESH, "lokalni.json")
+    try:
+        return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
+    except ValueError:
+        return {}
+
+
+def zapysaty_stan(st):
+    tmp = os.path.join(KESH, "lokalni.json.tmp")
+    json.dump(st, open(tmp, "w", encoding="utf-8"), indent=1)
+    os.replace(tmp, os.path.join(KESH, "lokalni.json"))
+
+
+def lok_tsilyi(db, ochikuvanyi_xz):
+    """Локальна БД db цила і з комплекту ochikuvanyi_xz (аудит № 32): SHA-256 розпакованого файла збігається із записаним
+    під час завантаження; перераховується, коли змінилися розмір чи час зміни."""
+    if not os.path.exists(db) or not ochikuvanyi_xz:
+        return False
+    st = lok_stan()
+    z = st.get(os.path.basename(db))
+    if not isinstance(z, dict) or z.get("sha256_xz") != ochikuvanyi_xz or not z.get("sha256"):
+        return False
+    if z.get("vidbytok") == vidbytok(db):
+        return True
+    if sha_failu(db) != z["sha256"]:
+        log(f"Локальний файл {os.path.basename(db)} змінено після завантаження (SHA-256 інший) — буде завантажено знову.")
+        return False
+    z["vidbytok"] = vidbytok(db)
+    zapysaty_stan(st)
+    return True
+
+
+def zavantazhyty_bd(nazva_xz, ochikuvanyi_xz, db, opys):
+    """Завантажити <nazva_xz>, перевірити SHA-256 і лише тоді замінити db (без хешу в meta.json — не береться)."""
+    if not ochikuvanyi_xz:
+        raise KomplektNeAktyvovano(f"у meta.json релізу немає SHA-256 для {nazva_xz}")
+    log(f"Завантажую {opys}…")
+    xz = db + ".xz"
+    try:
+        zavantazhyty(f"{RELIZ}/{nazva_xz}", xz)
+        if sha_failu(xz) != ochikuvanyi_xz:
+            raise KomplektNeAktyvovano(f"{nazva_xz} пошкоджено під час завантаження (SHA-256 не збігається)")
+        with lzma.open(xz, "rb") as fi, open(db + ".tmp", "wb") as fo:
+            shutil.copyfileobj(fi, fo, 1 << 20)
+        os.replace(db + ".tmp", db)
+    finally:
+        for x in (xz, db + ".tmp"):
+            if os.path.exists(x):
+                os.remove(x)
+    st = lok_stan()
+    st[os.path.basename(db)] = {"sha256_xz": ochikuvanyi_xz, "sha256": sha_failu(db), "vidbytok": vidbytok(db)}
+    zapysaty_stan(st)
+
+
 def onovyty(prymusovo=False, tykho=False):
     os.makedirs(KESH, exist_ok=True)
     perev = os.path.join(KESH, ".perevireno")
     lok = lok_meta()
     if (not prymusovo and lok and os.path.exists(f_db()) and os.path.exists(perev)
-            and time.time() - os.path.getmtime(perev) < 6 * 3600):
+            and time.time() - os.path.getmtime(perev) < 6 * 3600 and lok_tsilyi_abo_staryi_stan(f_db(), lok.get("sha256_xz"))):
         return True
     try:
         req = urllib.request.Request(f"{RELIZ}/meta.json", headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=60) as r:
             viddal = json.loads(r.read().decode("utf-8"))
     except Exception as e:  # noqa: BLE001
-        if not tykho:
-            log(f"Реліз індексу недоступний ({e}); {'працюю з локальним індексом' if os.path.exists(f_db()) else 'локального індексу немає'}.")
-        return os.path.exists(f_db())
+        tsilyi = bool(lok) and lok_tsilyi_abo_staryi_stan(f_db(), lok.get("sha256_xz"))
+        if not tykho or (os.path.exists(f_db()) and not tsilyi):
+            log(f"Реліз індексу недоступний ({e}); " + ("працюю з локальним індексом." if tsilyi else
+                "локального індексу немає або його змінено після завантаження — дію зупинено."))
+        return tsilyi
     open(perev, "w").close()
-    if not prymusovo and lok and os.path.exists(f_db()) and lok.get("sha256_xz") == viddal.get("sha256_xz"):
+    if not prymusovo and lok and lok.get("sha256_xz") == viddal.get("sha256_xz") and \
+            lok_tsilyi_abo_staryi_stan(f_db(), lok.get("sha256_xz")):
         return True
-    log(f"Завантажую індекс CODICES від {viddal.get('zibrano', '?')[:10]} "
-        f"({viddal.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)…")
-    xz = os.path.join(KESH, "codices.sqlite.xz")
-    zavantazhyty(f"{RELIZ}/codices.sqlite.xz", xz)
-    h = hashlib.sha256()
-    with open(xz, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    if viddal.get("sha256_xz") and h.hexdigest() != viddal["sha256_xz"]:
-        os.remove(xz)
-        raise SystemExit("Індекс пошкоджено під час завантаження (SHA-256 не збігається) — повторіть пізніше.")
-    with lzma.open(xz, "rb") as fi, open(f_db() + ".tmp", "wb") as fo:
-        shutil.copyfileobj(fi, fo, 1 << 20)
-    os.replace(f_db() + ".tmp", f_db())
-    os.remove(xz)
-    json.dump(viddal, open(f_meta(), "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    try:
+        if prymusovo or not lok_tsilyi(f_db(), viddal.get("sha256_xz")):
+            zavantazhyty_bd("codices.sqlite.xz", viddal.get("sha256_xz"), f_db(),
+                            f"індекс CODICES від {viddal.get('zibrano', '?')[:10]} ({viddal.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)")
+    except (KomplektNeAktyvovano, OSError, ValueError, lzma.LZMAError) as e:
+        if lok and lok_tsilyi(f_db(), lok.get("sha256_xz")):
+            log(f"Новий індекс CODICES від {viddal.get('zibrano', '?')[:10]} не активовано ({e}); працюю з попереднім від "
+                f"{lok.get('zibrano', '?')[:10]}.")
+            return True
+        raise SystemExit(f"Індекс CODICES не завантажено ({e}) — дію зупинено; назвіть користувачу дію і причину.")
+    tmp = f_meta() + ".tmp"
+    json.dump(viddal, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+    os.replace(tmp, f_meta())
     return True
+
+
+def lok_tsilyi_abo_staryi_stan(db, sha_xz):
+    """Для кешу до 1.6.0 (стану lokalni.json ще немає): файл уже перевіряли за SHA .xz під час завантаження —
+    записати відбиток тепер; далі — lok_tsilyi."""
+    st = lok_stan()
+    if os.path.exists(db) and sha_xz and os.path.basename(db) not in st:
+        st[os.path.basename(db)] = {"sha256_xz": sha_xz, "sha256": sha_failu(db), "vidbytok": vidbytok(db)}
+        zapysaty_stan(st)
+    return lok_tsilyi(db, sha_xz)
 
 
 def onovyty_teksty():
@@ -150,23 +244,16 @@ def onovyty_teksty():
         raise SystemExit("У поточному індексі немає повних текстів (реліз без codices_teksty.sqlite.xz). "
                          "Повні тексти — за посиланням із команди kartka.")
     mitka = os.path.join(KESH, ".teksty_sha")
-    if os.path.exists(f_db_t()) and os.path.exists(mitka) and open(mitka).read().strip() == t.get("sha256_xz"):
+    if os.path.exists(mitka) and open(mitka).read().strip() == t.get("sha256_xz"):
+        lok_tsilyi_abo_staryi_stan(f_db_t(), t.get("sha256_xz"))   # кеш до 1.6.0
+        os.remove(mitka)
+    if lok_tsilyi(f_db_t(), t.get("sha256_xz")):
         return
-    log(f"Завантажую повні тексти CODICES ({t.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)…")
-    xz = f_db_t() + ".xz"
-    zavantazhyty(f"{RELIZ}/codices_teksty.sqlite.xz", xz)
-    h = hashlib.sha256()
-    with open(xz, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    if t.get("sha256_xz") and h.hexdigest() != t["sha256_xz"]:
-        os.remove(xz)
-        raise SystemExit("Файл повних текстів пошкоджено під час завантаження (SHA-256 не збігається) — повторіть пізніше.")
-    with lzma.open(xz, "rb") as fi, open(f_db_t() + ".tmp", "wb") as fo:
-        shutil.copyfileobj(fi, fo, 1 << 20)
-    os.replace(f_db_t() + ".tmp", f_db_t())
-    os.remove(xz)
-    open(mitka, "w").write(t.get("sha256_xz", ""))
+    try:
+        zavantazhyty_bd("codices_teksty.sqlite.xz", t.get("sha256_xz"), f_db_t(),
+                        f"повні тексти CODICES ({t.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)")
+    except (KomplektNeAktyvovano, OSError, ValueError, lzma.LZMAError) as e:
+        raise SystemExit(f"Повні тексти не завантажено ({e}) — повторіть пізніше; назвіть користувачу дію і причину.")
 
 
 def f_db_a():
@@ -181,23 +268,16 @@ def onovyty_akty():
         raise SystemExit("У поточному індексі немає конституцій і законів (реліз без codices_akty.sqlite.xz). "
                          "Оновіть індекс (indeks --onovyty) або повторіть після найближчої збірки.")
     mitka = os.path.join(KESH, ".akty_sha")
-    if os.path.exists(f_db_a()) and os.path.exists(mitka) and open(mitka).read().strip() == t.get("sha256_xz"):
+    if os.path.exists(mitka) and open(mitka).read().strip() == t.get("sha256_xz"):
+        lok_tsilyi_abo_staryi_stan(f_db_a(), t.get("sha256_xz"))   # кеш до 1.6.0
+        os.remove(mitka)
+    if lok_tsilyi(f_db_a(), t.get("sha256_xz")):
         return
-    log(f"Завантажую конституції й закони CODICES ({t.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)…")
-    xz = f_db_a() + ".xz"
-    zavantazhyty(f"{RELIZ}/codices_akty.sqlite.xz", xz)
-    h = hashlib.sha256()
-    with open(xz, "rb") as f:
-        for b in iter(lambda: f.read(1 << 20), b""):
-            h.update(b)
-    if t.get("sha256_xz") and h.hexdigest() != t["sha256_xz"]:
-        os.remove(xz)
-        raise SystemExit("Файл конституцій і законів пошкоджено під час завантаження (SHA-256 не збігається) — повторіть пізніше.")
-    with lzma.open(xz, "rb") as fi, open(f_db_a() + ".tmp", "wb") as fo:
-        shutil.copyfileobj(fi, fo, 1 << 20)
-    os.replace(f_db_a() + ".tmp", f_db_a())
-    os.remove(xz)
-    open(mitka, "w").write(t.get("sha256_xz", ""))
+    try:
+        zavantazhyty_bd("codices_akty.sqlite.xz", t.get("sha256_xz"), f_db_a(),
+                        f"конституції й закони CODICES ({t.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)")
+    except (KomplektNeAktyvovano, OSError, ValueError, lzma.LZMAError) as e:
+        raise SystemExit(f"Конституції й закони не завантажено ({e}) — повторіть пізніше; назвіть користувачу дію і причину.")
 
 
 def pryiednaty_akty(con):
@@ -234,11 +314,32 @@ def zjednannia():
     if v is not None and v > 10:
         log(f"УВАГА: індекс старший за 10 днів (зібрано {m.get('zibrano', '?')[:10]}).")
     if m and not m.get("povnyi", True):
-        log(f"УВАГА: індекс неповний (бракує карток: {m.get('brakuie', '?')}; юрисдикцій: {m.get('yurysdyktsii', '?')}).")
+        log(f"УВАГА: індекс неповний (бракує карток: {m.get('brakuie', '?')}; юрисдикцій: {m.get('yurysdyktsii', '?')})"
+            + povnota_tekst(m) + ".")
+    elif m and povnota_tekst(m):
+        log("Увага щодо повноти:" + povnota_tekst(m) + ".")
     con = sqlite3.connect(f"file:{f_db()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     con.create_function("bez_diakrytyky", 1, bez_diakrytyky, deterministic=True)
     return con, m
+
+
+def povnota_tekst(m):
+    """Повнота за meta.json → povnota (аудит № 22): перелік проти лічильника сайту, найстаріша перевірка карток і текстів."""
+    p = (m or {}).get("povnota") or {}
+    dod = []
+    pr = p.get("perelik") or {}
+    if pr and not pr.get("povne", True):
+        dod.append("перелік розходиться з лічильником сайту — " + ", ".join(
+            f"{k}: {v.get('u_pereliku')} з {v.get('lichylnyk_saitu')}" for k, v in (pr.get("rozbizhnosti") or {}).items()))
+    k = p.get("kartky") or {}
+    if k.get("naistarisha_perevirka"):
+        dod.append(f"найстаріша перевірка картки précis — {k['naistarisha_perevirka']}")
+    t = p.get("teksty") or {}
+    if t.get("naistarishyi"):
+        dod.append(f"найстаріший повний текст — {t['naistarishyi']}" + (f" (старших за {t.get('strok_dniv')} дн.: "
+                                                                          f"{t['zastarili']})" if t.get("zastarili") else ""))
+    return ("; " + "; ".join(dod)) if dod else ""
 
 
 def pidpys(m):
@@ -458,6 +559,14 @@ def k_indeks(a):
         raise SystemExit("Локального індексу немає.")
     print(f"Індекс CODICES: зібрано {m.get('zibrano')}, précis {m.get('precis')}, юрисдикцій {m.get('yurysdyktsii')}, "
           f"повний: {m.get('povnyi')}, вік {vik(m)} дн.; файл {f_db()}")
+    p = m.get("povnota") or {}
+    if p:
+        print("Повнота: " + "; ".join(f"{n} — {'так' if p.get(k, {}).get('povne') else 'НІ'}" for k, n in
+                                       (("perelik", "перелік (лічильник сайту)"), ("kartky", "картки"), ("teksty", "тексти")))
+              + povnota_tekst(m))
+    else:
+        print("Повнота: у meta.json цього індексу немає поділу на перелік, картки й тексти (збірка до 1.5.0) — "
+              "«повний» означає лише, що опрацьовано всі відомі ID.")
     print(pidpys(m))
 
 
@@ -501,15 +610,45 @@ def umovy_poshuku(a, con):
     return umovy, par
 
 
-def umova_espl(zapyt):
-    """Справа ЄСПЛ за номером заяви (кілька — через кому), кодом CODICES ECH-… чи частиною назви."""
+def nomery_zaiav(zapyt):
+    """Номери заяв із запиту («28541/95, 30210/96») або None, якщо запит — не номери."""
     q = re.sub(r"(?i)\b(?:no|nos)\.\s*|№\s*", "", zapyt.strip()).translate(DEFISY)
     if re.fullmatch(r"\d{1,6}\s*[/-]\s*(?:\d{2}|\d{4})(\s*,\s*\d{1,6}\s*[/-]\s*(?:\d{2}|\d{4}))*", q):
-        n = [f"{int(a)}/{b[-2:]}" for a, b in re.findall(r"(\d{1,6})\s*[/-]\s*(\d{4}|\d{2})", q)]
-        mitky = ",".join("?" * len(n))
-        # посилання без номера заяви (лише назва) — за назвою, під якою ту саму справу названо з номером
-        return (f"(e.nomer IN ({mitky}) OR (e.nomer IS NULL AND lower(e.nazva) IN "
-                f"(SELECT DISTINCT lower(nazva) FROM espl_posylannia WHERE nomer IN ({mitky}) AND nazva IS NOT NULL)))"), n + n
+        return [f"{int(a)}/{b[-2:]}" for a, b in re.findall(r"(\d{1,6})\s*[/-]\s*(\d{4}|\d{2})", q)]
+    return None
+
+
+def prypushchennia_za_nazvoiu(con, nomery, dod="", par=()):
+    """Посилання без номера заяви, назва яких збігається з назвою, під якою CODICES наводить запитані заяви (аудит № 23).
+    Це припущення, а не точне посилання: у лічбу не входить. Назву, під якою в індексі є й інші номери заяв, —
+    неоднозначна (різні справи з однією назвою) і припущенням не стає. → (рядки précis, неоднозначні назви)."""
+    mitky = ",".join("?" * len(nomery))
+    nazvy = {r[0] for r in con.execute(f"SELECT DISTINCT lower(nazva) FROM espl_posylannia WHERE nomer IN ({mitky}) "
+                                       "AND nazva IS NOT NULL", nomery)}
+    neodn = {r[0] for r in con.execute(f"SELECT DISTINCT lower(nazva) FROM espl_posylannia WHERE nomer IS NOT NULL "
+                                       f"AND nomer NOT IN ({mitky}) AND nazva IS NOT NULL", nomery)} & nazvy
+    odn = sorted(nazvy - neodn)
+    rows = []
+    if odn:
+        rows = con.execute(
+            "SELECT p.*, e.nazva AS e_nazva FROM espl_posylannia e JOIN precis p ON p.id = e.precis_id WHERE e.nomer IS NULL "
+            f"AND lower(e.nazva) IN ({','.join('?' * len(odn))}) AND p.id NOT IN (SELECT precis_id FROM espl_posylannia "
+            f"WHERE nomer IN ({mitky})){dod} ORDER BY p.krajina, p.data", [*odn, *nomery, *par]).fetchall()
+    bachyv, rez = set(), []
+    for r in rows:
+        if r["id"] not in bachyv:
+            bachyv.add(r["id"])
+            rez.append(r)
+    return rez, sorted(neodn)
+
+
+def umova_espl(zapyt):
+    """Справа ЄСПЛ за номером заяви (кілька — через кому), кодом CODICES ECH-… чи частиною назви. Для номерів —
+    лише точні посилання (з 1.6.0: посилання лише за назвою — окремо, prypushchennia_za_nazvoiu)."""
+    q = re.sub(r"(?i)\b(?:no|nos)\.\s*|№\s*", "", zapyt.strip()).translate(DEFISY)
+    n = nomery_zaiav(zapyt)
+    if n:
+        return f"e.nomer IN ({','.join('?' * len(n))})", n
     if re.fullmatch(r"(?i)ECH-\d{4}-[0-9A-Z]{1,2}-\d{3}", q):
         return "(e.kod_ech = ? OR e.nomer IN (SELECT nomer FROM espl_posylannia WHERE kod_ech = ? AND nomer IS NOT NULL))", \
             [q.upper(), q.upper()]
@@ -593,7 +732,55 @@ def k_poshuk(a):
                 print(f"   … {x['fragment'][:300]}")
             print(f"   тезаурус: {x['tezaurus'][:200]} | повні тексти: {x['povni_movy'] or 'немає'} | {x['url']}")
     log(f"Знайдено: {vsogo}" + (f", показано {len(riadky)}" if len(riadky) < vsogo else ""))
+    if getattr(a, "espl", None) and nomery_zaiav(a.espl):
+        pr, neodn = prypushchennia_za_nazvoiu(con, nomery_zaiav(a.espl), " AND " + VYKL_SQL)
+        if pr or neodn:
+            log(f"Поза вибіркою: précis, що згадують справу лише за назвою (припущення, без номера заяви) — {len(pr)}"
+                + (f"; неоднозначні назви (ними названо й інші заяви): {'; '.join(neodn)}" if neodn else "")
+                + " — команда espl покаже їх окремо.")
+    if vsogo == 0 and a.tekst and a.de != "akty":
+        diagnostyka_nulia(con, a, umovy, par)
     log(pidpys(m))
+
+
+SLUZHBOVI = {"the", "and", "for", "with", "from", "that", "this", "des", "les", "dans", "pour", "par", "une", "aux", "sur", "est"}
+
+
+def rozshyrennia(q):
+    """Ширші варіанти запиту FTS5 на випадок нуля (аудит № 34): слова через AND; основи слів із *."""
+    slova = [w for w in re.findall(r"[^\W\d_]+", re.sub(r"\b(?:AND|OR|NOT|NEAR)\b", " ", q or ""))
+             if len(w) > 2 and w.lower() not in SLUZHBOVI]
+    if not slova:
+        return []
+    varianty = [("слова запиту через AND", " AND ".join(slova)),
+                ("основи слів із *", " AND ".join(w[:max(5, len(w) - 3)] + "*" if len(w) > 5 else w + "*" for w in slova))]
+    rez, bachyv = [], {q}
+    for opys, z in varianty:
+        if z not in bachyv:
+            bachyv.add(z)
+            rez.append((opys, z))
+    return rez
+
+
+def diagnostyka_nulia(con, a, umovy, par):
+    """Нуль збігів --tekst: що дають ширші варіанти запиту в тому самому місці пошуку (précis чи повні тексти)."""
+    povni = a.de == "povnyi"
+    log(f"Нуль збігів у {'повних текстах' if povni else 'текстах précis'} за запитом. Перш ніж стверджувати, що практики "
+        "немає, — ширші варіанти, інша мова (французькі précis і тексти), рубрика тезауруса (--tezaurus), "
+        + ("précis (--de precis)" if povni else "повні тексти (--de povnyi)") + ":")
+    for opys, z in rozshyrennia(a.tekst):
+        try:
+            if povni:
+                k = con.execute("SELECT count(DISTINCT tk.precis_id) FROM t.tekst_poshuk JOIN t.tekst tk ON tk.id = "
+                                "tekst_poshuk.rowid JOIN precis p ON p.id = tk.precis_id WHERE tekst_poshuk MATCH ?"
+                                + "".join(" AND " + u for u in umovy), [z, *par]).fetchone()[0]
+            else:
+                k = con.execute("SELECT count(DISTINCT t.precis_id) FROM poshuk JOIN pereklad t ON t.rowid = poshuk.rowid "
+                                "JOIN precis p ON p.id = t.precis_id WHERE poshuk MATCH ?"
+                                + "".join(" AND " + u for u in umovy), [z, *par]).fetchone()[0]
+        except sqlite3.OperationalError:
+            k = "помилка запиту"
+        log(f"  розширення «{opys}» ({z}): {k} précis")
 
 
 def druk_kartky(d, mova, m=None, z_api=False):
@@ -844,7 +1031,18 @@ def k_espl(a):
             print(f"     {x['nazva'][:200]}")
             print(f"     посилання: {x['espl_sprava']} ({'блок «Cross-references»' if r['e_sposib'] == 'blok' else 'текст précis'}) | {x['url']}")
     log(f"Справи ЄСПЛ за запитом: {'; '.join(spravy[:10])}{' …' if len(spravy) > 10 else ''}")
-    log(f"Précis, що посилаються: {len(vybir)}" + ("" if a.z_espl else " (без précis самого ЄСПЛ; --z-espl — з ними)"))
+    log(f"Précis, що посилаються: {len(vybir)}" + (" (точні посилання — за номером заяви)" if nomery_zaiav(a.zapyt) else "")
+        + ("" if a.z_espl else " (без précis самого ЄСПЛ; --z-espl — з ними)"))
+    if nomery_zaiav(a.zapyt):
+        pr, neodn = prypushchennia_za_nazvoiu(con, nomery_zaiav(a.zapyt), dod, par)
+        if pr:
+            print("\nПрипущення — précis, що згадують справу лише за назвою, без номера заяви (у лічбу не входять; "
+                  "перевірити за карткою, чи це та сама справа):")
+            for r in pr:
+                print(f"  {r['kod']} | {data_ua(r['data'])} | {r['sud']} | за назвою «{r['e_nazva']}» | {r['url']}")
+        log(f"Припущень за назвою: {len(pr)} (не враховано)"
+            + (f"; неоднозначні назви — ними в індексі названо й інші заяви, тож припущенням не є: {'; '.join(neodn)}"
+               if neodn else ""))
     nomery = sorted({r["e_nomer"] for r in vybir if r["e_nomer"]})
     if nomery:
         log("Саме рішення ЄСПЛ (скіл «praktyka-espl»): " + HUDOC_PIDKAZKA.format(",".join(nomery[:5])))
@@ -852,14 +1050,65 @@ def k_espl(a):
     log(pidpys(m))
 
 
+INTERVAL_API = 1.0    # с між початками запитів до codices.coe.int (п. 3 інструкції проєкту: ≤ 1 запиту на секунду)
+MAKS_SPROB = 3        # спроб на запит; повтори — лише 429 і 5xx
+KESH_ZHYVO_GOD = 24
+_chas = time.monotonic
+_spaty = time.sleep
+
+
+class Zablokovano(Exception):
+    """401, 403, 407, 451 — доступ заборонено: дію зупинити, обхідних шляхів не шукати."""
+
+
+class Klient:
+    """Один клієнт на домен (аудит № 33): пауза INTERVAL_API перед кожним запитом, включно з повторами й другим запитом
+    zhyvo; повтори лише на 429/5xx (Retry-After або 2, 6 с), не більше MAKS_SPROB; блокування — Zablokovano."""
+
+    def __init__(self):
+        self.ostanni = {}
+
+    def skynuty(self):
+        self.ostanni.clear()
+
+    def zapyt(self, url, tilo=None, zag=None, timeout=120):
+        domen = urllib.parse.urlsplit(url).hostname or ""
+        for sproba in range(MAKS_SPROB):
+            chekaty = self.ostanni.get(domen, -1e12) + INTERVAL_API - _chas()
+            if chekaty > 0:
+                _spaty(chekaty)
+            self.ostanni[domen] = _chas()
+            req = urllib.request.Request(url, data=tilo, headers=zag or {}, method="POST" if tilo else "GET")
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as r:
+                    return r.read()
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403, 407, 451):
+                    raise Zablokovano(f"{domen}: HTTP {e.code}")
+                if e.code not in (429, 500, 502, 503, 504) or sproba == MAKS_SPROB - 1:
+                    raise
+                try:
+                    pauza = float((e.headers or {}).get("Retry-After") or 0)
+                except (TypeError, ValueError):
+                    pauza = 0
+                pauza = min(max(pauza, 2 * 3 ** sproba), 60)
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if sproba == MAKS_SPROB - 1:
+                    raise
+                pauza = 2 * 3 ** sproba
+            _spaty(pauza)
+        raise RuntimeError(f"{url}: вичерпано спроби")
+
+
+KLIENT = Klient()
+
+
 def api_get(shliakh, dani=None):
     tilo = json.dumps(dani).encode() if dani is not None else None
     zag = {"User-Agent": UA, "Accept": "application/json"}
     if tilo:
         zag["Content-Type"] = "application/json"
-    req = urllib.request.Request(f"{API}/{shliakh}", data=tilo, headers=zag, method="POST" if tilo else "GET")
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return json.loads(r.read())
+    return json.loads(KLIENT.zapyt(f"{API}/{shliakh}", tilo, zag))
 
 
 def umovy_aktiv(a, alias="k"):
@@ -1104,24 +1353,62 @@ def k_porivniannia(a):
     log(pidpys(m))
 
 
-def k_zhyvo(a):
-    kod = a.kod.strip()
-    if vykliuchenyi_kod(kod):
-        raise SystemExit(VYKL_POVIDOMLENNIA)
-    if re.fullmatch(r"[0-9a-fA-F-]{36}", kod):
+def zhyvo_kartka(kod):
+    """Картка précis з API за точним кодом чи UUID (аудит № 23): код — лише точний збіг referenceCode (префікс, що
+    підходить до кількох précis, — помилка з кандидатами); UUID — відповідь API має бути саме цим précis."""
+    uuid = re.fullmatch(r"[0-9a-fA-F-]{36}", kod)
+    if uuid:
         pid = kod.lower()
     else:
         krajina = kod.split("-")[0].lower()
         d = api_get("search", {"Text": "", "Type": "PRECIS", "Country": krajina, "ReferenceCode": kod.upper(),
                                "Page": 0, "Size": 10, "CountryFilterList": [], "ThesaurusFilterList": [],
                                "TreePathList": []})
-        time.sleep(1)
-        zbig = [r for r in d.get("searchResult", []) if r.get("type") == "PRECIS"
-                and (r.get("title") or "").upper().startswith(kod.upper())]
-        if not zbig:
+        kandydaty = [r for r in (d or {}).get("searchResult", []) if r.get("type") == "PRECIS"
+                     and (r.get("title") or "").upper().startswith(kod.upper())]
+        tochni = [r for r in kandydaty if re.split(r"[\s:,]", (r.get("title") or "").strip(), 1)[0].upper() == kod.upper()]
+        if not tochni:
+            if kandydaty:
+                raise SystemExit(f"Код {kod} неповний чи неоднозначний — у API його точного збігу немає; кандидати: "
+                                 + ", ".join(re.split(r"\s", r.get("title", ""), 1)[0] for r in kandydaty[:10])
+                                 + ". Вкажіть повний код précis.")
             raise SystemExit(f"API не знайшов précis {kod}.")
-        pid = zbig[0]["id"]
+        if len(tochni) > 1:
+            raise SystemExit(f"API повернув кілька précis з кодом {kod} — вкажіть UUID: "
+                             + ", ".join(r.get("id", "") for r in tochni))
+        pid = tochni[0]["id"]
     d = api_get(f"precis/{pid}")
+    if not d:
+        raise SystemExit(f"API не знайшов précis {kod}.")
+    if (d.get("id") or "").lower() != pid.lower():
+        raise SystemExit(f"API повернув інший précis ({d.get('id')}), ніж запитано ({pid}) — картку не показано.")
+    if not uuid and (d.get("referenceCode") or "").upper() != kod.upper():
+        raise SystemExit(f"API повернув précis {d.get('referenceCode')}, а запитано {kod} — картку не показано.")
+    return d
+
+
+def k_zhyvo(a):
+    kod = a.kod.strip()
+    if vykliuchenyi_kod(kod):
+        raise SystemExit(VYKL_POVIDOMLENNIA)
+    f_k = os.path.join(KESH, "zhyvo", re.sub(r"[^\w.-]", "_", kod.upper()) + ".json")
+    try:
+        if time.time() - os.path.getmtime(f_k) < KESH_ZHYVO_GOD * 3600:
+            d = json.load(open(f_k, encoding="utf-8"))
+            log(f"zhyvo: з кешу (до {KESH_ZHYVO_GOD} год)")
+        else:
+            raise OSError
+    except (OSError, ValueError):
+        try:
+            d = zhyvo_kartka(kod)
+        except Zablokovano as e:
+            raise SystemExit(f"Доступ до CODICES заблоковано ({e}) — дію зупинено. Назвіть користувачу дію (zhyvo {kod}) "
+                             "і причину; обхідних шляхів не шукати.")
+        except (urllib.error.URLError, RuntimeError, OSError, ValueError) as e:
+            raise SystemExit(f"API CODICES недоступний ({e}) — повторіть пізніше; назвіть користувачу дію і причину.")
+        os.makedirs(os.path.dirname(f_k), exist_ok=True)
+        json.dump(d, open(f_k + ".tmp", "w", encoding="utf-8"), ensure_ascii=False)
+        os.replace(f_k + ".tmp", f_k)
     if vykliuchenyi_kod(d.get("referenceCode")) or vykliuchenyi_kod(str(d.get("country") or "")):
         raise SystemExit(VYKL_POVIDOMLENNIA)
     tr = d.get("precisTranslations") or {}

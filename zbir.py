@@ -2,6 +2,12 @@
 """Збирач індексу CODICES (précis конституційних і міжнародних судів, Венеційська комісія Ради Європи).
 
 Автор: В'ячеслав Плескач
+Версія 1.5.0 (20.12.2026, аудит «Судова практика у документах ВРП», № 22): повнота окремо для переліку (розбіжність із
+лічильником сайту за юрисдикціями), карток (найстаріша перевірка) і текстів (найстаріше завантаження, застарілі) — у
+meta.json → povnota; «povnyi» — лише коли повні всі три (публікація — коли зібрано всі картки й тексти: розбіжність
+переліку з лічильником сайту не зупиняє випуск, а позначається). Повний текст за тим самим шляхом завантажується знову,
+коли картку précis змінено (lastModifiedDate новіший за записаний під час завантаження тексту), або старший за
+TEKST_STROK_DNIV; облік — kesh/teksty_meta.json; невдале повторне завантаження не видаляє наявного тексту.
 Версія 1.4.1 (14.12.2026): конституції й закони без англійського тексту — французькою (akt.mova); закони, які перелік
 віддає без перекладу, дочитуються окремо (GET /law/{id}).
 Версія 1.4.0 (14.12.2026): конституції й закони — окрема БД codices_akty.sqlite (крок akty; --bez-aktiv — пропустити).
@@ -54,7 +60,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.4.1"
+VERSIIA = "1.5.0"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
 UA = "SDI-research/1.0"
@@ -79,6 +85,7 @@ KLIUCHI_KRAINY = {"countryCode", "countryTranslation", "continent"}
 TUT = os.path.dirname(os.path.abspath(__file__))
 F_TEZ_UKR = os.path.join(TUT, "dovidnyky", "tezaurus_ukr.csv")
 NOVI_DNIV = 60
+TEKST_STROK_DNIV = 365   # повний текст, старший за стільки днів, завантажується знову (поступово, у межах --onovyty-maks)
 
 stat = {"zapyty": 0, "bajty": 0, "povtory": 0}
 _ostannii = [0.0]
@@ -156,8 +163,33 @@ def perelik(krajina, ochikuvano):
             break
         st += 1
     if ochikuvano is not None and len(set(ids)) != ochikuvano:
-        log(f"  УВАГА {krajina}: у переліку {len(set(ids))}, у лічильнику сайту {ochikuvano}")
+        log(f"  УВАГА {krajina}: у переліку {len(set(ids))}, у лічильнику сайту {ochikuvano} (позначається в meta.json → "
+            "povnota.perelik)")
     return list(dict.fromkeys(ids))
+
+
+def povnota_zboru(ids_za_krainamy, lichylnyky, brakuie_kartok, brakuie_tekstiv, kesh, vsi, teksty_meta):
+    """Повнота окремо для переліку, карток і текстів (аудит № 22: раніше «povnyi» означав лише, що опрацьовано всі вже
+    відомі ID, а розбіжність із лічильником сайту лише журналювалася)."""
+    rozb = {kr: {"u_pereliku": len(set(ids)), "lichylnyk_saitu": lichylnyky.get(kr)}
+            for kr, ids in ids_za_krainamy.items()
+            if lichylnyky.get(kr) is not None and len(set(ids)) != lichylnyky.get(kr)}
+    chasy = [os.path.getmtime(shliakh_kartky(kesh, p)) for p in vsi if os.path.exists(shliakh_kartky(kesh, p))]
+    naistarisha = dt.datetime.fromtimestamp(min(chasy), dt.timezone.utc).date().isoformat() if chasy else None
+    zav = [x.get("zavantazheno") for x in (teksty_meta or {}).values() if x.get("zavantazheno")]
+    mezha = (dt.date.today() - dt.timedelta(days=TEKST_STROK_DNIV)).isoformat()
+    return {
+        "perelik": {"povne": not rozb, "u_pereliku": sum(len(set(x)) for x in ids_za_krainamy.values()),
+                    "lichylnyk_saitu": sum(v for k, v in lichylnyky.items() if k in ids_za_krainamy and v is not None),
+                    "rozbizhnosti": rozb},
+        "kartky": {"povne": brakuie_kartok == 0, "brakuie": brakuie_kartok, "naistarisha_perevirka": naistarisha},
+        "teksty": {"povne": brakuie_tekstiv == 0, "brakuie": brakuie_tekstiv, "naistarishyi": min(zav) if zav else None,
+                   "zastarili": sum(1 for z in zav if z < mezha), "strok_dniv": TEKST_STROK_DNIV},
+    }
+
+
+def povnyi_indeks(povnota):
+    return all(x.get("povne") for x in povnota.values())
 
 
 # ---------- картки ----------
@@ -529,7 +561,8 @@ def zapysaty_espl(con, syri):
             "nomeriv": len({r[1] for r in rez if r[1]})}
 
 
-def pobuduvaty(kesh, vykhid, ids_za_krainamy, krainy_dovidnyk, lichylnyky, tezaurus_derevo, dodano, povnyi, pochatok):
+def pobuduvaty(kesh, vykhid, ids_za_krainamy, krainy_dovidnyk, lichylnyky, tezaurus_derevo, dodano, povnyi, pochatok,
+               povnota=None):
     os.makedirs(vykhid, exist_ok=True)
     db = os.path.join(vykhid, "codices.sqlite")
     if os.path.exists(db):
@@ -558,7 +591,7 @@ def pobuduvaty(kesh, vykhid, ids_za_krainamy, krainy_dovidnyk, lichylnyky, tezau
     log(f"Посилання на ЄСПЛ: {espl_stat}")
     zibrano = dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
     meta = {"zibrano": zibrano, "precis": vsogo, "brakuie": brak, "yurysdyktsii": len(ids_za_krainamy),
-            "povnyi": povnyi and brak == 0, "skhema": SKHEMA_VERSIIA, "zbir_versiia": VERSIIA,
+            "povnyi": povnyi and brak == 0, "povnota": povnota or {}, "skhema": SKHEMA_VERSIIA, "zbir_versiia": VERSIIA,
             "pochatok_dodano": pochatok, "dzherelo": DZHERELO, "source": DZHERELO_ENG,
             "umovy": ("Некомерційна неофіційна копія для освітніх і дослідницьких цілей; комерційне використання "
                       "заборонено; не пов'язана з Радою Європи і не схвалена нею; актуальні дані — codices.coe.int."),
@@ -651,6 +684,27 @@ def tekst_zapysy(kesh, ids, movy, zapasni=()):
 
 def shliakh_tekstu(kesh, sh):
     return os.path.join(kesh, "teksty", sh + ".gz")
+
+
+def teksty_do_onovlennia(kesh, zapysy, teksty_meta, maks=None):
+    """Шляхи наявних у кеші повних текстів, які треба завантажити знову: картку précis змінено після завантаження
+    тексту (той самий шлях — інший документ) або текст старший за TEKST_STROK_DNIV. Найстаріші — першими."""
+    mezha = time.time() - TEKST_STROK_DNIV * 86400
+    zmina = {}
+    for pid, _, _, sh in zapysy:
+        d = chytaty_kartku(kesh, pid) or {}
+        z = (d.get("lastModifiedDate") or "")[:19]
+        zmina[sh] = max(zmina.get(sh, ""), z)
+    rez = []
+    for sh, z in zmina.items():
+        f = shliakh_tekstu(kesh, sh)
+        if not os.path.exists(f):
+            continue
+        zap = (teksty_meta or {}).get(sh) or {}
+        if (zap.get("kartka_zmineno") and z and z > zap["kartka_zmineno"]) or os.path.getmtime(f) < mezha:
+            rez.append((os.path.getmtime(f), sh))
+    rez = [sh for _, sh in sorted(rez)]
+    return rez[:maks] if maks else rez
 
 
 def zavantazhyty_tekst(kesh, sh):
@@ -1030,7 +1084,7 @@ def main():
 
         # повні тексти (лише після всіх карток; відсутні на сайті — у переліку, повтор через 30 днів)
         movy = [m.strip() for m in a.movy_tekstiv.split(",") if m.strip()]
-        zapysy, nemaie, brak_t = [], set(), []
+        zapysy, nemaie, brak_t, teksty_meta = [], set(), [], {}
         if movy:
             f_nem = os.path.join(a.kesh, "teksty_nemaie.json")
             nem = json.load(open(f_nem, encoding="utf-8")) if os.path.exists(f_nem) else {}
@@ -1040,19 +1094,40 @@ def main():
             zapysy = tekst_zapysy(a.kesh, vsi, movy, zapasni)
             shliakhy = list(dict.fromkeys(z[3] for z in zapysy))
             brak_t = [sh for sh in shliakhy if sh not in nem and not os.path.exists(shliakh_tekstu(a.kesh, sh))]
+            f_tm = os.path.join(a.kesh, "teksty_meta.json")
+            teksty_meta = json.load(open(f_tm, encoding="utf-8")) if os.path.exists(f_tm) else {}
+            zmina_kartky = {}
+            for pid, _, _, sh in zapysy:
+                z = ((chytaty_kartku(a.kesh, pid) or {}).get("lastModifiedDate") or "")[:19]
+                zmina_kartky[sh] = max(zmina_kartky.get(sh, ""), z)
+            onovyty_t = teksty_do_onovlennia(a.kesh, zapysy, teksty_meta, a.onovyty_maks)
             log(f"Повні тексти ({','.join(movy)}; запасні: {','.join(zapasni) or '—'}): {len(shliakhy)}; у кеші: {len(shliakhy) - len(brak_t) - len(nem)}; "
                 f"завантажити: {len(brak_t)}; немає на сайті: {len(nem)}")
+            log(f"Повні тексти до повторного завантаження (змінено картку чи старші за {TEKST_STROK_DNIV} дн.): "
+                f"{len(onovyty_t)}")
             zt = 0
-            for i, sh in enumerate(brak_t, 1):
+            for i, sh in enumerate(brak_t + onovyty_t, 1):
                 if zupyneno or time.monotonic() > termin:
                     zupyneno = True
                     log(f"Ліміт часу: тексти зупинено після {zt}")
                     break
-                if not zavantazhyty_tekst(a.kesh, sh):
+                if zavantazhyty_tekst(a.kesh, sh):
+                    teksty_meta[sh] = {"zavantazheno": dt.date.today().isoformat(), "kartka_zmineno": zmina_kartky.get(sh, "")}
+                elif sh in onovyty_t:
+                    # документа за цим шляхом на сайті більше немає — наявний текст лишається, позначка для звіту
+                    teksty_meta.setdefault(sh, {})["nedostupnyi"] = dt.date.today().isoformat()
+                else:
                     nem[sh] = dt.date.today().isoformat()
                 zt += 1
                 if i % 500 == 0:
-                    log(f"  тексти: {i}/{len(brak_t)}, {time.monotonic() - t0:.0f} с")
+                    log(f"  тексти: {i}/{len(brak_t) + len(onovyty_t)}, {time.monotonic() - t0:.0f} с")
+            for sh in shliakhy:   # тексти до 1.5.0: дата завантаження — за часом файла, зміна картки — невідома
+                f = shliakh_tekstu(a.kesh, sh)
+                if sh not in teksty_meta and os.path.exists(f):
+                    teksty_meta[sh] = {"zavantazheno": dt.date.fromtimestamp(os.path.getmtime(f)).isoformat(),
+                                       "kartka_zmineno": zmina_kartky.get(sh, "")}
+            json.dump(teksty_meta, open(f_tm + ".tmp", "w", encoding="utf-8"))
+            os.replace(f_tm + ".tmp", f_tm)
             json.dump(nem, open(f_nem, "w", encoding="utf-8"))
             nemaie = set(nem)
             brak_t = [sh for sh in shliakhy if sh not in nemaie and not os.path.exists(shliakh_tekstu(a.kesh, sh))]
@@ -1061,11 +1136,16 @@ def main():
         if not a.bez_aktiv and not a.kraini:
             akty = zibraty_akty(a.kesh, termin) if not zupyneno else ([], [], False)
             zupyneno = zupyneno or not akty[2]
-        povnyi = not zupyneno and zalyshok == 0 and not brak_t and not a.kraini
+        zibrano_vse = not zupyneno and zalyshok == 0 and not brak_t and not a.kraini
+        povnota = povnota_zboru(ids_za_krainamy, lichylnyky, zalyshok, len(brak_t), a.kesh, vsi, teksty_meta)
+        povnyi = zibrano_vse and povnyi_indeks(povnota)
+        if zibrano_vse and not povnyi:
+            log(f"Перелік розходиться з лічильником сайту: {povnota['perelik']['rozbizhnosti']} — індекс публікується з "
+                "позначкою «povnyi: false» (meta.json → povnota)")
         if a.bez_indeksu:
-            return 0 if povnyi else 3
+            return 0 if zibrano_vse else 3
         meta = pobuduvaty(a.kesh, a.vykhid, ids_za_krainamy, dovidnyk, lichylnyky, tezaurus_derevo,
-                          dodano, povnyi, pochatok)
+                          dodano, povnyi, pochatok, povnota)
         log(f"Індекс: {meta['precis']} précis, {meta['rozmir'] / 1e6:.1f} МБ, xz {meta['rozmir_xz'] / 1e6:.1f} МБ; "
             f"повний: {meta['povnyi']}; час {time.monotonic() - t0:.0f} с")
         if movy:
@@ -1084,7 +1164,7 @@ def main():
             k = meta["akty"]
             log(f"Конституції й закони: {k['konstytutsii']} + {k['zakony']}, статей {k['statei']}, "
                 f"{k['rozmir'] / 1e6:.1f} МБ, xz {k['rozmir_xz'] / 1e6:.1f} МБ; французькою: {len(k['fra'])}; без тексту: {len(k['bez_tekstu'])}")
-        return 0 if meta["povnyi"] or a.kraini else 3
+        return 0 if (zibrano_vse and meta["brakuie"] == 0) or a.kraini else 3
     except ZminaAPI as e:
         log(str(e))
         return 2
