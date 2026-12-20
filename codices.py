@@ -2,6 +2,13 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
+Версія 1.7.0 (20.12.2026, аудит «Судова практика у документах ВРП», рецензія раунду 3):
+  Н4 — zhyvo: картка з кешу проходить ту саму перевірку, що й відповідь API (pereviryty_kartku: UUID чи точний код,
+       обов'язкові id і referenceCode, виключена юрисдикція), до показу й до запису в кеш; чужа чи неповна картка
+       з кешу — запит до API, виключена — зупинка;
+  Н5 — кеш до 1.6.0 без перевіреного стану (lokalni.json) не підписується як цілий за неперевіреним SHA архіву —
+       завантажується знову;
+  № 24 — перехресні посилання на précis виключених юрисдикцій (RUS-…, BLR-…) у kartka / zhyvo не друкуються.
 Версія 1.6.0 (20.12.2026, аудит «Судова практика у документах ВРП», етап 4):
   № 22 — повнота індексу окремо для переліку (розбіжність із лічильником сайту), карток і текстів — у попередженні й indeks;
   № 23 — espl і poshuk --espl: точні посилання (за номером заяви чи кодом ECH) окремо від припущень за назвою справи,
@@ -73,7 +80,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.6.0"
+VERSIIA = "1.7.0"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -227,12 +234,7 @@ def onovyty(prymusovo=False, tykho=False):
 
 
 def lok_tsilyi_abo_staryi_stan(db, sha_xz):
-    """Для кешу до 1.6.0 (стану lokalni.json ще немає): файл уже перевіряли за SHA .xz під час завантаження —
-    записати відбиток тепер; далі — lok_tsilyi."""
-    st = lok_stan()
-    if os.path.exists(db) and sha_xz and os.path.basename(db) not in st:
-        st[os.path.basename(db)] = {"sha256_xz": sha_xz, "sha256": sha_failu(db), "vidbytok": vidbytok(db)}
-        zapysaty_stan(st)
+    """Старий кеш без перевіреного стану потребує повторного завантаження."""
     return lok_tsilyi(db, sha_xz)
 
 
@@ -783,6 +785,18 @@ def diagnostyka_nulia(con, a, umovy, par):
         log(f"  розширення «{opys}» ({z}): {k} précis")
 
 
+VYKL_POSYLANNIA = re.compile(r"\b(?:" + "|".join(x.upper() for x in VYKLIUCHENI) + r")-\d{4}-\d+-\d+", re.I)
+
+
+def bez_vykliuchenykh_posylan(v):
+    """Рядки «Cross-references» з кодом précis виключеної юрисдикції (RUS-…, BLR-…) — пропустити (№ 24, рецензія
+    раунду 3); рішення ЄСПЛ проти цих держав («… v. Russia») лишаються. На індексі 20.12.2026 таких рядків немає —
+    захист на випадок появи в нових précis. → (текст, кількість пропущених рядків)."""
+    ryadky = v.split("\n")
+    zalysh = [r for r in ryadky if not VYKL_POSYLANNIA.search(r)]
+    return "\n".join(zalysh).strip(), len(ryadky) - len(zalysh)
+
+
 def druk_kartky(d, mova, m=None, z_api=False):
     print(f"{d['kod']} — {d['sud']} ({d['krajina_nazva']}), рішення від {data_ua(d['data'])} № {d['nomer']}")
     if d.get("palata"):
@@ -794,6 +808,10 @@ def druk_kartky(d, mova, m=None, z_api=False):
     for nazva, k in (("Headnote", "headnote"), ("Summary", "summary"), ("Додаткова інформація", "dodatkovo"),
                      ("Перехресні посилання", "posylannia")):
         v = chystyi(t.get(k))
+        if v and k == "posylannia":
+            v, propushcheno = bez_vykliuchenykh_posylan(v)
+            if propushcheno:
+                log(f"{VYKL_POVIDOMLENNIA} Пропущено перехресних посилань на précis цих юрисдикцій: {propushcheno}.")
         if v:
             print(f"\n{nazva}:\n{v}")
     if d["tezaurus"]:
@@ -1387,6 +1405,20 @@ def zhyvo_kartka(kod):
     return d
 
 
+def pereviryty_kartku(kod, d):
+    """Однакова перевірка перед кешуванням і перед видачею."""
+    if not isinstance(d, dict):
+        raise ValueError("пошкоджена картка")
+    pid, ref = d.get("id"), d.get("referenceCode")
+    if not all(isinstance(v, str) and v.strip() for v in (pid, ref)):
+        raise ValueError("відсутній ідентифікатор або код précis")
+    if vykliuchenyi_kod(ref) or vykliuchenyi_kod(str(d.get("country") or "")):
+        raise SystemExit(VYKL_POVIDOMLENNIA)
+    actual = pid if re.fullmatch(r"[0-9a-fA-F-]{36}", kod) else ref
+    if actual.casefold() != kod.casefold():
+        raise ValueError("отримано інший précis")
+
+
 def k_zhyvo(a):
     kod = a.kod.strip()
     if vykliuchenyi_kod(kod):
@@ -1394,13 +1426,16 @@ def k_zhyvo(a):
     f_k = os.path.join(KESH, "zhyvo", re.sub(r"[^\w.-]", "_", kod.upper()) + ".json")
     try:
         if time.time() - os.path.getmtime(f_k) < KESH_ZHYVO_GOD * 3600:
-            d = json.load(open(f_k, encoding="utf-8"))
+            with open(f_k, encoding="utf-8") as fh:
+                d = json.load(fh)
+            pereviryty_kartku(kod, d)
             log(f"zhyvo: з кешу (до {KESH_ZHYVO_GOD} год)")
         else:
             raise OSError
     except (OSError, ValueError):
         try:
             d = zhyvo_kartka(kod)
+            pereviryty_kartku(kod, d)
         except Zablokovano as e:
             raise SystemExit(f"Доступ до CODICES заблоковано ({e}) — дію зупинено. Назвіть користувачу дію (zhyvo {kod}) "
                              "і причину; обхідних шляхів не шукати.")
