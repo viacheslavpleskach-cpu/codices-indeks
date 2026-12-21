@@ -2,6 +2,13 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
+Версія 1.7.1 (21.12.2026, аудит «Судова практика у документах ВРП», живі сценарії пакета раунду 5):
+  tekst --mova: коли тексту запитаною мовою немає, прямо сказано, якої мови немає і яка показана (раніше — лише позначка
+  «(fra)» у заголовку); tekst --shukaty: «показано місця» — лише коли місця знайдено; літера «İ» (турецькі й
+  азербайджанські назви) більше не зсуває показаний фрагмент (у нижньому регістрі вона займає два знаки — зсув до 126
+  знаків, 59 із 5 928 текстів); попередження про повноту — без зайвого «;»; indeks: зіпсована локальна база без доступу до релізу —
+  відмова й код 1; кілька одночасних процесів — замок кешу: один завантажує, інші чекають і беруть готове (раніше
+  з чотирьох одночасних перших запусків три падали, а читач міг дістати базу й meta.json різних випусків; indeks: раніше після попередження друкувався звичайний опис індексу з кодом 0; пошук і картки й тоді зупинялися).
 Версія 1.7.0 (20.12.2026, аудит «Судова практика у документах ВРП», рецензія раунду 3):
   Н4 — zhyvo: картка з кешу проходить ту саму перевірку, що й відповідь API (pereviryty_kartku: UUID чи точний код,
        обов'язкові id і referenceCode, виключена юрисдикція), до показу й до запису в кеш; чужа чи неповна картка
@@ -80,7 +87,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.7.0"
+VERSIIA = "1.7.1"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -150,8 +157,9 @@ def lok_stan():
 
 
 def zapysaty_stan(st):
-    tmp = os.path.join(KESH, "lokalni.json.tmp")
-    json.dump(st, open(tmp, "w", encoding="utf-8"), indent=1)
+    tmp = os.path.join(KESH, f"lokalni.json.{os.getpid()}.tmp")   # спільний замок можуть тримати кілька процесів
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, indent=1)
     os.replace(tmp, os.path.join(KESH, "lokalni.json"))
 
 
@@ -196,12 +204,61 @@ def zavantazhyty_bd(nazva_xz, ochikuvanyi_xz, db, opys):
     zapysaty_stan(st)
 
 
+_zamok_keshu = None        # (шлях, відкритий файл) — замок кешу цього процесу
+
+
+def zamknuty(vykliuchnyi=False, strok=900):
+    """Замок кешу між процесами (fcntl.flock на {KESH}/.zamok). Спільний тримається до кінця процесу: поки він читає бази,
+    інший процес не замінить комплект; виключний — на час завантаження й заміни. Невдала зміна замка звільняє
+    попередній (flock), тож два процеси, що чекають виключного, один одного не блокують. Без fcntl (Windows) — без замка."""
+    global _zamok_keshu
+    try:
+        import fcntl
+    except ImportError:
+        return
+    p = os.path.join(KESH, ".zamok")
+    if _zamok_keshu is None or _zamok_keshu[0] != p:
+        if _zamok_keshu:
+            _zamok_keshu[1].close()
+        _zamok_keshu = (p, open(p, "a+b"))
+    kinets, skazano = time.time() + strok, False
+    while True:
+        try:
+            fcntl.flock(_zamok_keshu[1], (fcntl.LOCK_EX if vykliuchnyi else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.time() > kinets:
+                raise SystemExit(f"Кеш індексу {KESH} понад {strok // 60} хв зайнятий іншим процесом — дію зупинено; дочекайтеся "
+                                 "його завершення й повторіть.")
+            if not skazano:
+                log("Чекаю: індекс оновлює або читає інший процес…")
+                skazano = True
+            time.sleep(0.1)
+
+
+def _svizhyi_i_tsilyi():
+    perev, lok = os.path.join(KESH, ".perevireno"), lok_meta()
+    return bool(lok and os.path.exists(f_db()) and os.path.exists(perev) and time.time() - os.path.getmtime(perev) < 6 * 3600
+                and lok_tsilyi_abo_staryi_stan(f_db(), lok.get("sha256_xz")))
+
+
 def onovyty(prymusovo=False, tykho=False):
+    """Перевірка й оновлення індексу під замком кешу; після повернення процес тримає спільний замок (1.7.1)."""
     os.makedirs(KESH, exist_ok=True)
+    zamknuty()
+    if not prymusovo and _svizhyi_i_tsilyi():
+        return True
+    zamknuty(True)      # інший процес міг щойно оновити індекс — _onovyty перевіряє все спочатку
+    try:
+        return _onovyty(prymusovo, tykho)
+    finally:
+        zamknuty()
+
+
+def _onovyty(prymusovo=False, tykho=False):
     perev = os.path.join(KESH, ".perevireno")
     lok = lok_meta()
-    if (not prymusovo and lok and os.path.exists(f_db()) and os.path.exists(perev)
-            and time.time() - os.path.getmtime(perev) < 6 * 3600 and lok_tsilyi_abo_staryi_stan(f_db(), lok.get("sha256_xz"))):
+    if not prymusovo and _svizhyi_i_tsilyi():
         return True
     try:
         req = urllib.request.Request(f"{RELIZ}/meta.json", headers={"User-Agent": UA})
@@ -238,8 +295,27 @@ def lok_tsilyi_abo_staryi_stan(db, sha_xz):
     return lok_tsilyi(db, sha_xz)
 
 
+def pid_vykliuchnym(klyuch, db, zavantazhennia):
+    """Дозавантажити частину klyuch (teksty, akty) під виключним замком, якщо її немає чи вона не з цього випуску. Поки
+    процес чекав замка, інший міг замінити весь індекс — тоді вже відкрита база précis застаріла: зупинка."""
+    m = lok_meta() or {}
+    if lok_tsilyi(db, (m.get(klyuch) or {}).get("sha256_xz")):
+        return
+    zamknuty(True)
+    try:
+        if (lok_meta() or {}).get("sha256_xz") != m.get("sha256_xz"):
+            raise SystemExit("Індекс щойно оновив інший процес — повторіть команду.")
+        zavantazhennia()
+    finally:
+        zamknuty()
+
+
 def onovyty_teksty():
     """БД повних текстів (окремий файл релізу) — завантажити, якщо її немає або вона застаріла."""
+    pid_vykliuchnym("teksty", f_db_t(), _onovyty_teksty)
+
+
+def _onovyty_teksty():
     m = lok_meta() or {}
     t = m.get("teksty")
     if not t:
@@ -264,6 +340,10 @@ def f_db_a():
 
 def onovyty_akty():
     """БД конституцій і законів (окремий файл релізу) — завантажити, якщо її немає або вона застаріла."""
+    pid_vykliuchnym("akty", f_db_a(), _onovyty_akty)
+
+
+def _onovyty_akty():
     m = lok_meta() or {}
     t = m.get("akty")
     if not t:
@@ -319,7 +399,7 @@ def zjednannia():
         log(f"УВАГА: індекс неповний (бракує карток: {m.get('brakuie', '?')}; юрисдикцій: {m.get('yurysdyktsii', '?')})"
             + povnota_tekst(m) + ".")
     elif m and povnota_tekst(m):
-        log("Увага щодо повноти:" + povnota_tekst(m) + ".")
+        log("Увага щодо повноти: " + povnota_tekst(m).lstrip("; ") + ".")
     con = sqlite3.connect(f"file:{f_db()}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     con.create_function("bez_diakrytyky", 1, bez_diakrytyky, deterministic=True)
@@ -555,10 +635,13 @@ def vykliuchenyi_kod(kod):
 
 
 def k_indeks(a):
-    onovyty(prymusovo=a.onovyty)
+    tsilyi = onovyty(prymusovo=a.onovyty)
     m = lok_meta()
     if not m:
         raise SystemExit("Локального індексу немає.")
+    if not tsilyi:
+        raise SystemExit("Локальну базу індексу пошкоджено чи змінено, а реліз недоступний — індексом користуватися не можна "
+                         "(див. повідомлення вище). Назвіть користувачу дію (завантаження релізу) і причину.")
     print(f"Індекс CODICES: зібрано {m.get('zibrano')}, précis {m.get('precis')}, юрисдикцій {m.get('yurysdyktsii')}, "
           f"повний: {m.get('povnyi')}, вік {vik(m)} дн.; файл {f_db()}")
     p = m.get("povnota") or {}
@@ -1466,6 +1549,11 @@ def k_zhyvo(a):
     druk_kartky(karta, a.mova, z_api=True)
 
 
+def nyzhnii(t):
+    """Нижній регістр зі збереженням довжини: «İ».lower() — два знаки, і позиції збігів зсувалися б відносно тексту."""
+    return t.replace("\u0130", "i").lower()
+
+
 def k_tekst(a):
     if vykliuchenyi_kod(a.kod):  # з індексу після збірки 1.2.0+ їх немає взагалі — відповідь та сама
         raise SystemExit(VYKL_POVIDOMLENNIA)
@@ -1477,8 +1565,12 @@ def k_tekst(a):
         raise SystemExit(f"У індексі немає {a.kod}.")
     pryiednaty_teksty(con)
     rows = con.execute("SELECT * FROM t.tekst WHERE precis_id = ? ORDER BY mova", (p["id"],)).fetchall()
-    if a.mova:
-        rows = [r for r in rows if r["mova"] == a.mova] or rows
+    if a.mova and rows:
+        potribni = [r for r in rows if r["mova"] == a.mova]
+        if not potribni:
+            log(f"УВАГА: тексту мовою «{a.mova}» для {p['kod']} в індексі немає — показано текст мовою «{rows[0]['mova']}». "
+                "У звіті назвіть мову фактично використаного тексту.")
+        rows = potribni or rows
     if not rows:
         povni = json.loads(p["povni_teksty"] or "[]")
         raise SystemExit(f"Повного тексту англійською, українською чи французькою для {p['kod']} в індексі немає. "
@@ -1489,15 +1581,16 @@ def k_tekst(a):
            f"https://codices.coe.int/api/staticFiles/{r['shliakh']}")
     t = r["tekst"]
     if a.shukaty:
-        slova = [w for w in re.findall(r"\w+", a.shukaty.lower()) if w]
-        fraza = a.shukaty.strip().strip('"').lower().translate(DEFISY).translate(APOSTROFY)
-        tl = t.lower().translate(str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u00ad": " "})).translate(APOSTROFY)
+        slova = [w for w in re.findall(r"\w+", nyzhnii(a.shukaty)) if w]
+        fraza = nyzhnii(a.shukaty.strip().strip('"')).translate(DEFISY).translate(APOSTROFY)
+        tl = nyzhnii(t).translate(str.maketrans({"\u2010": "-", "\u2011": "-", "\u2012": "-", "\u2013": "-", "\u00ad": " "})).translate(APOSTROFY)
         mistsia = [mt.start() for mt in re.finditer(re.escape(fraza), tl)]
         if not mistsia and slova:
-            log(f"Точної фрази «{a.shukaty}» у тексті немає; показано місця, де поруч є всі її слова "
-                f"(це не цитата фрази — перед цитуванням прочитати фрагмент).")
             mistsia = [mt.start() for mt in re.finditer(re.escape(slova[0]), tl)
                        if all(w in tl[max(0, mt.start() - a.kontekst): mt.start() + a.kontekst] for w in slova)]
+            if mistsia:
+                log(f"Точної фрази «{a.shukaty}» у тексті немає; показано місця, де поруч є всі її слова "
+                    f"(це не цитата фрази — перед цитуванням прочитати фрагмент).")
         print(zag)
         if not mistsia:
             print(f"«{a.shukaty}» у тексті не знайдено (пошук без урахування регістру; спробуйте окремі слова).")
