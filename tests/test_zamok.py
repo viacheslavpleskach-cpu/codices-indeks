@@ -92,6 +92,19 @@ class Zamok(unittest.TestCase):
             self.assertIsInstance(x, tuple, x)
             self.assertEqual(x[0], x[1])
 
+    def test_zipsovanyi_meta_json(self):
+        """Втрата живлення могла лишити meta.json порожнім чи обрізаним (на codices.py 1.7.1 кожна команда тоді падала, доки кеш не
+        вилучать вручну): без мережі — відмова, з мережею — цілий випуск."""
+        v = [vypusk("v1")]
+        for vmist in (b"", b'{"zibrano": "v', b"[]", bytes(50)):
+            with self.subTest(vmist=vmist):
+                self.procesy((v, 1))
+                with open(os.path.join(self.kesh, "meta.json"), "wb") as f:
+                    f.write(vmist)
+                bez_merezhi = self.procesy((None, 1))[0]
+                self.assertTrue(bez_merezhi is None or "SystemExit" in bez_merezhi, bez_merezhi)
+                self.assertEqual(self.procesy((v, 1)), [("v1", "v1")])
+
     def test_zainiatyi_kesh(self):
         a = modul(self.kesh)
         os.makedirs(self.kesh)

@@ -2,6 +2,8 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
+Версія 1.7.2 (22.12.2026, аудит практики, пакет раунду 5): порожній чи обрізаний meta.json у кеші (втрата живлення) — індекс
+  завантажується знову, без мережі — відмова; раніше кожна команда падала, доки кеш не вилучать вручну.
 Версія 1.7.1 (21.12.2026, аудит «Судова практика у документах ВРП», живі сценарії пакета раунду 5):
   tekst --mova: коли тексту запитаною мовою немає, прямо сказано, якої мови немає і яка показана (раніше — лише позначка
   «(fra)» у заголовку); tekst --shukaty: «показано місця» — лише коли місця знайдено; літера «İ» (турецькі й
@@ -87,7 +89,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.7.1"
+VERSIIA = "1.7.2"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -121,7 +123,14 @@ def f_db_t():
 
 
 def lok_meta():
-    return json.load(open(f_meta(), encoding="utf-8")) if os.path.exists(f_meta()) else None
+    """meta.json локального комплекту; None — файла немає або він зіпсований (порожній чи обрізаний після втрати живлення):
+    тоді комплект завантажується знову, а без мережі — відмова."""
+    try:
+        with open(f_meta(), encoding="utf-8") as f:
+            m = json.load(f)
+    except (FileNotFoundError, ValueError):
+        return None
+    return m if isinstance(m, dict) else None
 
 
 def zavantazhyty(url, shliakh):
