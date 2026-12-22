@@ -2,6 +2,9 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
+Версія 1.7.4 (22.12.2026, самоперевірка після аудиту практики): після невдалої активації нового випуску кожен запуск
+  попереджає, що індекс старий (раніше наступні 6 год — мовчки); meta.json випуску не того типу — попередній комплект, а не
+  AttributeError; кеш карток zhyvo — тимчасовий файл свій у кожного процесу (раніше — збої одночасних запусків).
 Версія 1.7.3 (22.12.2026, рецензія раунду 5, Н25 — патч аудитора): lokalni.json, що містить не словник (список, null, рядок,
   число), — як відсутній; раніше — AttributeError.
 Версія 1.7.2 (22.12.2026, аудит практики, пакет раунду 5): порожній чи обрізаний meta.json у кеші (втрата живлення) — індекс
@@ -75,6 +78,7 @@ pokazhchyk, tezaurus), --de precis|povnyi (де шукати --tekst), --krajina
 Українські назви рубрик — неофіційний переклад власника ресурсу; оригінальні назви не змінено.
 """
 import argparse
+import contextlib
 import csv
 import datetime as dt
 import hashlib
@@ -91,7 +95,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.7.3"
+VERSIIA = "1.7.4"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -124,15 +128,26 @@ def f_db_t():
     return os.path.join(KESH, "codices_teksty.sqlite")
 
 
+def perevir_meta(m):
+    """→ m, якщо meta.json випуску має очікувану будову; інакше ValueError. До 1.7.4 рядок, число чи список замість словника
+    (також у «teksty» й «akty») давали AttributeError замість роботи з попереднім цілим комплектом."""
+    if not isinstance(m, dict) or not m:
+        raise ValueError("meta.json випуску — порожній або не словник")
+    chastyny = [m, *(m.get(k) or {} for k in ("teksty", "akty"))]
+    if not all(isinstance(x, dict) and isinstance(x.get("rozmir_xz", 0), (int, float)) for x in chastyny) or \
+            not isinstance(m.get("zibrano", ""), str):
+        raise ValueError("у meta.json випуску дата збирання, розмір чи опис частини — не того типу")
+    return m
+
+
 def lok_meta():
     """meta.json локального комплекту; None — файла немає або він зіпсований (порожній чи обрізаний після втрати живлення):
     тоді комплект завантажується знову, а без мережі — відмова."""
     try:
         with open(f_meta(), encoding="utf-8") as f:
-            m = json.load(f)
+            return perevir_meta(json.load(f))
     except (FileNotFoundError, ValueError):
         return None
-    return m if isinstance(m, dict) else None
 
 
 def zavantazhyty(url, shliakh):
@@ -276,22 +291,24 @@ def _onovyty(prymusovo=False, tykho=False):
     try:
         req = urllib.request.Request(f"{RELIZ}/meta.json", headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=60) as r:
-            viddal = json.loads(r.read().decode("utf-8"))
+            viddal = perevir_meta(json.loads(r.read().decode("utf-8")))
     except Exception as e:  # noqa: BLE001
         tsilyi = bool(lok) and lok_tsilyi_abo_staryi_stan(f_db(), lok.get("sha256_xz"))
         if not tykho or (os.path.exists(f_db()) and not tsilyi):
             log(f"Реліз індексу недоступний ({e}); " + ("працюю з локальним індексом." if tsilyi else
                 "локального індексу немає або його змінено після завантаження — дію зупинено."))
         return tsilyi
-    open(perev, "w").close()
     if not prymusovo and lok and lok.get("sha256_xz") == viddal.get("sha256_xz") and \
             lok_tsilyi_abo_staryi_stan(f_db(), lok.get("sha256_xz")):
+        open(perev, "w").close()
         return True
     try:
         if prymusovo or not lok_tsilyi(f_db(), viddal.get("sha256_xz")):
             zavantazhyty_bd("codices.sqlite.xz", viddal.get("sha256_xz"), f_db(),
                             f"індекс CODICES від {viddal.get('zibrano', '?')[:10]} ({viddal.get('rozmir_xz', 0) / 1e6:.0f} МБ; одноразово)")
     except (KomplektNeAktyvovano, OSError, ValueError, lzma.LZMAError) as e:
+        with contextlib.suppress(OSError):      # інакше наступні 6 год старий індекс читався б без попередження (1.7.4)
+            os.remove(perev)
         if lok and lok_tsilyi(f_db(), lok.get("sha256_xz")):
             log(f"Новий індекс CODICES від {viddal.get('zibrano', '?')[:10]} не активовано ({e}); працюю з попереднім від "
                 f"{lok.get('zibrano', '?')[:10]}.")
@@ -300,6 +317,7 @@ def _onovyty(prymusovo=False, tykho=False):
     tmp = f_meta() + ".tmp"
     json.dump(viddal, open(tmp, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
     os.replace(tmp, f_meta())
+    open(perev, "w").close()
     return True
 
 
@@ -1538,8 +1556,10 @@ def k_zhyvo(a):
         except (urllib.error.URLError, RuntimeError, OSError, ValueError) as e:
             raise SystemExit(f"API CODICES недоступний ({e}) — повторіть пізніше; назвіть користувачу дію і причину.")
         os.makedirs(os.path.dirname(f_k), exist_ok=True)
-        json.dump(d, open(f_k + ".tmp", "w", encoding="utf-8"), ensure_ascii=False)
-        os.replace(f_k + ".tmp", f_k)
+        tmp = f"{f_k}.{os.getpid()}.tmp"        # своя назва в кожного процесу (1.7.4)
+        with open(tmp, "w", encoding="utf-8") as fo:
+            json.dump(d, fo, ensure_ascii=False)
+        os.replace(tmp, f_k)
     if vykliuchenyi_kod(d.get("referenceCode")) or vykliuchenyi_kod(str(d.get("country") or "")):
         raise SystemExit(VYKL_POVIDOMLENNIA)
     tr = d.get("precisTranslations") or {}

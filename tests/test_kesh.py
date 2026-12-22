@@ -171,6 +171,72 @@ class Kesh(unittest.TestCase):
                 self.assertIn("оновив інший процес", self.onovyty(fajly)[0])
             self.assertEqual(self.zapyty, [])
 
+    def test_stara_baza_lyshe_z_poperedzhenniam(self):
+        """Новий випуск не активовано — попередження в КОЖНОМУ наступному запуску, а не лише в першому: до 1.7.4 позначка
+        «перевірено» ставилася до активації, і попередній індекс далі читався мовчки (6 год)."""
+        v1, v2 = z.vypusk("v1"), z.vypusk("v2")
+        for prymusovo in (False, True):
+            for nazva, zlyi in (("обрив бази", {**v2, BAZA: v2[BAZA][:-20]}), ("без файла", {"meta.json": v2["meta.json"]})):
+                with self.subTest(nazva, prymusovo=prymusovo):
+                    self.onovyty(v1, prymusovo=True)
+                    if not prymusovo:
+                        os.utime(os.path.join(self.m.KESH, ".perevireno"), (1, 1))
+                    for zapusk in (1, 2, 3):
+                        r, log = self.onovyty(zlyi, prymusovo=prymusovo and zapusk == 1)
+                        self.assertTrue(r and "зупинка" not in str(r), r)
+                        self.assertIn("не активовано", log, f"запуск {zapusk} — без попередження")
+                        self.assertEqual(self.baza(), "v1")
+                    r, log = self.onovyty(v2)
+                    self.assertEqual((self.baza(), "не активовано" in log), ("v2", False))
+                    self.assertEqual(self.onovyty(None)[1], "")       # щойно активовано — без звернення до мережі
+
+    def test_meta_vypusku_ne_toho_typu(self):
+        """meta.json випуску — рядок, число, список чи словник із частинами не того типу: як недоступний випуск (з попереднім
+        комплектом — попередження щоразу, без нього — зупинка чи відмова), а не AttributeError; так само локальний meta.json."""
+        v1, v2 = z.vypusk("v1"), z.vypusk("v2")
+        m = json.loads(v2["meta.json"])
+        for vmist in ('"text"', "3", "[]", "[1]", "null", "true", "{}", "", "{", {**m, "zibrano": 5}, {**m, "rozmir_xz": "x"}, {**m, "teksty": "x"}, {**m, "akty": {"rozmir_xz": []}}):
+            vmist = vmist if isinstance(vmist, str) else json.dumps(vmist)
+            with self.subTest(vmist=vmist[:60]):
+                import shutil
+                shutil.rmtree(self.m.KESH, ignore_errors=True)
+                self.m._zamok_keshu = self.m._zamok_keshu and self.m._zamok_keshu[1].close()
+                zlyi = {**v2, "meta.json": vmist.encode()}
+                r, _ = self.onovyty(zlyi)
+                self.assertTrue(r is False or "зупинка" in str(r), r)
+                self.onovyty(v1)
+                os.utime(os.path.join(self.m.KESH, ".perevireno"), (1, 1))
+                for _ in range(2):
+                    r, log = self.onovyty(zlyi)
+                    self.assertTrue(r and "зупинка" not in str(r), r)
+                    self.assertIn("працюю з локальним індексом", log)
+                    self.assertEqual(self.baza(), "v1")
+                with open(os.path.join(self.m.KESH, "meta.json"), "w", encoding="utf-8") as f:
+                    f.write(vmist)
+                self.assertIsNone(self.m.lok_meta())
+                self.assertNotIn("зупинка", str(self.onovyty(v1)[0]))
+                self.assertEqual((self.baza(), self.m.lok_meta()["zibrano"]), ("v1", "v1"))
+
+    def test_kesh_zhyvo_odnochasno(self):
+        """Кеш zhyvo: тимчасовий файл — свій у кожного процесу (до 1.7.4 — спільна назва: FileNotFoundError або чужий вміст)."""
+        import types
+        d = {"id": "a" * 8, "referenceCode": "EST-2020-1-001", "country": "est", "decisionDate": "2020-01-01"}
+        nazvy, zamina = [], os.replace
+
+        def replace(src, dst):
+            nazvy.append(os.path.basename(src))
+            zamina(src, dst)
+        a = types.SimpleNamespace(kod="EST-2020-1-001", mova="eng")
+        for pid in (111, 222):
+            with patch.object(self.m, "zhyvo_kartka", lambda k: d), patch.object(self.m.os, "getpid", lambda p=pid: p), \
+                    patch.object(self.m.os, "replace", replace), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.m.k_zhyvo(a)
+            f = os.path.join(self.m.KESH, "zhyvo", "EST-2020-1-001.json")
+            with open(f, encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), d)
+            os.remove(f)
+        self.assertEqual(len(set(nazvy)), 2, nazvy)
+
 
 if __name__ == "__main__":
     unittest.main()
