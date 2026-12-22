@@ -99,6 +99,21 @@ class Kesh(unittest.TestCase):
         self.assertTrue(r and "зупинка" not in str(r), r)
         self.assertIn("працюю з локальним індексом", log)
 
+    def test_stan_ne_slovnyk(self):
+        """Рецензія раунду 5, Н25 (reg5.py, test_25_*): зіпсований чи не той JSON у lokalni.json — кешу не довіряти, з
+        мережею — цілий випуск."""
+        v1 = z.vypusk("v1")
+        for vmist in ("", "{", "[]", "null", '"text"', "3"):
+            with self.subTest(vmist=vmist):
+                self.onovyty(v1, prymusovo=True)
+                with open(os.path.join(self.m.KESH, "lokalni.json"), "w", encoding="utf-8") as f:
+                    f.write(vmist)
+                self.assertEqual(self.m.lok_stan(), {})
+                r, _ = self.onovyty(v1, prymusovo=True)
+                self.assertNotIn("зупинка", str(r))
+                self.assertEqual(self.baza(), "v1")
+                self.assertTrue(self.m.lok_stan())
+
     def test_vidbytok_onovliuietsia(self):
         """Змінився лише час файла: SHA-256 перераховується один раз, далі — за розміром і часом."""
         self.onovyty(z.vypusk("v1"))

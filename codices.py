@@ -2,6 +2,8 @@
 """Пошук практики конституційних і міжнародних судів в індексі CODICES (скіл «praktyka-codices»).
 
 Автор: В'ячеслав Плескач
+Версія 1.7.3 (22.12.2026, рецензія раунду 5, Н25 — патч аудитора): lokalni.json, що містить не словник (список, null, рядок,
+  число), — як відсутній; раніше — AttributeError.
 Версія 1.7.2 (22.12.2026, аудит практики, пакет раунду 5): порожній чи обрізаний meta.json у кеші (втрата живлення) — індекс
   завантажується знову, без мережі — відмова; раніше кожна команда падала, доки кеш не вилучать вручну.
 Версія 1.7.1 (21.12.2026, аудит «Судова практика у документах ВРП», живі сценарії пакета раунду 5):
@@ -89,7 +91,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSIIA = "1.7.2"
+VERSIIA = "1.7.3"
 RELIZ = "https://github.com/viacheslavpleskach-cpu/codices-indeks/releases/download/indeks"
 API = "https://codices.coe.int/api"
 SAIT = "https://codices.coe.int/codices/documents/precis/"
@@ -160,8 +162,10 @@ def vidbytok(p):
 def lok_stan():
     p = os.path.join(KESH, "lokalni.json")
     try:
-        return json.load(open(p, encoding="utf-8")) if os.path.exists(p) else {}
-    except ValueError:
+        with open(p, encoding="utf-8") as f:
+            state = json.load(f)
+        return state if isinstance(state, dict) else {}
+    except (FileNotFoundError, ValueError):
         return {}
 
 
